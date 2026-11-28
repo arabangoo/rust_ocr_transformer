@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rust_ocr_transformer"
-description = "Video-first Rust OCR pipeline — SSIM frame sampling + temporal dedup, emitting timestamped text/SRT for RAG ingestion."
+description = "Pure-Rust OCR pipeline for images and video: resident ONNX models, SSIM frame sampling, temporal dedup, timestamped text and SRT for RAG ingestion."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"

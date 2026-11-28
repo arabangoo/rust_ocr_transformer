@@ -84,6 +84,22 @@ pub struct Recognized {
     pub bbox: BBox,
 }
 
+/// 한 이미지의 OCR 결과 묶음 — 방향 보정 정보와 원본 크기를 함께 담는다.
+///
+/// **좌표 계약**: `regions[*].bbox` 는 항상 **입력 원본 이미지의 좌표**다. 방향 보정으로
+/// 이미지를 돌려 읽었어도 박스는 원본 좌표로 되돌려 담는다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrOutput {
+    /// 읽기 전에 이미지를 시계방향으로 돌린 각도(0/90/180/270). 0 이면 그대로 읽었다.
+    pub rotation: u32,
+    /// 원본 이미지 폭(px).
+    pub width: u32,
+    /// 원본 이미지 높이(px).
+    pub height: u32,
+    /// 읽기순서로 정렬된 인식 결과.
+    pub regions: Vec<Recognized>,
+}
+
 /// 범용 객체 검출 결과(클래스 라벨 + 점수 + 박스).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Detection {

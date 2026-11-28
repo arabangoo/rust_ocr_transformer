@@ -12,3 +12,7 @@ __pycache__/
 # ONNX 모델 가중치 (레포에 커밋하지 않음 — 런타임에 받거나 사용자가 배치)
 *.onnx
 /models/
+
+# 로컬 도구 상태와 내부 검토 메모 (저장소에 넣지 않음)
+.elasticore/
+OCR_TECH_REVIEW.md

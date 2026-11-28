@@ -4,28 +4,32 @@
 //! [`TractModel`]이 고정 입력 형상의 ONNX를 적재해 1회 추론을 돌리는 공용 러너이고, 그 위에
 //! 작업별 백엔드(텍스트 검출/인식, 분류, 객체 검출)가 [`crate::tasks`]의 trait 을 구현한다.
 //! 전처리는 [`crate::preprocess`], 후처리는 [`crate::postprocess`]의 재사용 함수를 쓴다.
+//! 여러 이미지를 처리할 때는 모델을 한 번만 적재하는 [`crate::backends::session::OcrSession`] 을 쓴다.
 //!
 //! ## 검증 경계 (정직한 고지)
-//! 텍스트 검출/인식(OCR)은 **실제 PP-OCRv5 모델(한·영·일 등)로 동작 검증됨** — 실 화면 사진에서
-//! 검출·인식·DB unclip·XY-Cut 읽기순서·자동 방향 보정([`recognize_image_auto`])까지 확인했다.
+//! 텍스트 검출/인식(OCR)은 **실제 PP-OCRv5 모델(한·영·일 등)로 동작 검증됨**.
 //! 분류([`TractClassifier`])와 객체 검출([`TractObjectDetector`])은 컴파일·구조는 갖췄으나 **실모델
 //! 정확도는 미검증**이다 — 특히 객체 검출은 **출력 레이아웃을 `[N,6]`으로 가정**해 모델에 따라
 //! 디코더 교체가 필요할 수 있다. 검출 박스는 축 정렬이다(개별 줄의 회전은 미적용).
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use tract_onnx::pb;
 use tract_onnx::prelude::*;
 
-use crate::engine::OcrEngine;
 use crate::error::{Result, VisionError};
-use crate::preprocess;
+use crate::preprocess::{self, ChannelOrder};
 use crate::postprocess;
 use crate::tasks::{Classifier, ObjectDetector, TextDetector, TextRecognizer};
 use crate::types::{BBox, Classification, Crop, Detection, Frame, Recognized, TextBox};
 
 /// 빌드된 실행 가능 모델(고정 입력 형상).
 type Runnable = TypedRunnableModel<TypedModel>;
+
+/// PaddleOCR 계열 모델의 기본 채널 순서(OpenCV 로 읽은 BGR 로 학습됨).
+pub const PADDLE_CHANNEL_ORDER: ChannelOrder = ChannelOrder::Bgr;
 
 /// 공용 ONNX 러너 — 고정 입력 [1,3,h,w]로 모델을 적재하고 1회 추론한다.
 /// 모든 작업 백엔드가 이 위에 올라가므로, 새 작업은 전/후처리만 추가하면 된다.
@@ -70,19 +74,33 @@ impl TractModel {
 
     /// [1,3,h,w] f32 텐서로 1회 추론 → (출력 슬라이스, 출력 형상).
     pub fn run(&self, data: Vec<f32>) -> Result<(Vec<f32>, Vec<usize>)> {
+        let expected = 3 * self.in_h * self.in_w;
+        if data.len() != expected {
+            return Err(VisionError::backend(format!(
+                "input tensor has {} values, model expects {expected} (1x3x{}x{})",
+                data.len(),
+                self.in_h,
+                self.in_w
+            )));
+        }
         let input = Tensor::from_shape(&[1, 3, self.in_h, self.in_w], &data)
             .map_err(|e| VisionError::backend(format!("tensor from_shape: {e}")))?;
         let out = self
             .model
             .run(tvec!(input.into()))
             .map_err(|e| VisionError::backend(format!("inference: {e}")))?;
-        let t = &out[0];
+        let t = out.first().ok_or_else(|| VisionError::backend("model produced no output"))?;
         let shape = t.shape().to_vec();
         let slice = t
             .as_slice::<f32>()
             .map_err(|e| VisionError::backend(format!("output as f32: {e}")))?
             .to_vec();
         Ok((slice, shape))
+    }
+
+    /// 0 으로 채운 입력을 한 번 흘려 출력 형상을 얻는다(모델 계약 검증용).
+    pub fn probe_output_shape(&self) -> Result<Vec<usize>> {
+        Ok(self.run(vec![0.0; 3 * self.in_h * self.in_w])?.1)
     }
 }
 
@@ -93,12 +111,18 @@ impl TractModel {
 pub struct TractTextDetector {
     model: TractModel,
     bin_threshold: f32,
+    /// 박스 점수 임계값 — 박스 사각형 안 확률맵 평균이 이보다 낮으면 버린다
+    /// (PaddleOCR 의 det_db_box_thresh, 기본 0.6). 잡음 점과 얼룩을 걸러 낸다.
+    box_threshold: f32,
+    /// 검출 공간에서 박스 짧은 변의 최소 길이(px). PaddleOCR min_size 와 같은 3.
+    min_side: usize,
     min_area: usize,
     /// DB unclip 비율 — 수축된 검출 박스를 글자 전체가 들어오도록 바깥으로 팽창.
     /// PaddleOCR 의 det_db_unclip_ratio 에 해당(1.0 = 미적용, 권장 1.5).
     unclip_ratio: f32,
     /// XY-Cut 읽기순서의 최소 분할 간격(px). 단/행을 가르는 빈 픽셀 임계값.
     xycut_gap: usize,
+    channel_order: ChannelOrder,
 }
 
 impl TractTextDetector {
@@ -107,14 +131,29 @@ impl TractTextDetector {
         Ok(Self {
             model: TractModel::load(model_path, h, w)?,
             bin_threshold: 0.3,
+            box_threshold: 0.6,
+            min_side: 3,
             min_area: 16,
             unclip_ratio: 1.5,
             xycut_gap: 8,
+            channel_order: PADDLE_CHANNEL_ORDER,
         })
     }
 
+    /// 입력 (높이, 너비).
+    pub fn dims(&self) -> (usize, usize) {
+        self.model.dims()
+    }
+
+    /// 확률맵 이진화 임계값(기본 0.3).
     pub fn with_threshold(mut self, bin_threshold: f32) -> Self {
         self.bin_threshold = bin_threshold;
+        self
+    }
+
+    /// 박스 점수 임계값(기본 0.6, 0.0 = 끔).
+    pub fn with_box_threshold(mut self, box_threshold: f32) -> Self {
+        self.box_threshold = box_threshold.max(0.0);
         self
     }
 
@@ -130,37 +169,66 @@ impl TractTextDetector {
         self.xycut_gap = gap.max(1);
         self
     }
+
+    /// 입력 채널 순서(기본 BGR, PaddleOCR 학습 조건).
+    pub fn with_channel_order(mut self, order: ChannelOrder) -> Self {
+        self.channel_order = order;
+        self
+    }
 }
 
 impl TextDetector for TractTextDetector {
     fn detect(&self, frame: &Frame) -> Result<Vec<TextBox>> {
         let (h, w) = self.model.dims();
-        let (data, scale) =
-            preprocess::letterbox_chw(&frame.image, h, w, preprocess::IMAGENET_MEAN, preprocess::IMAGENET_STD);
+        let (data, scale) = preprocess::letterbox_chw_ordered(
+            &frame.image,
+            h,
+            w,
+            preprocess::IMAGENET_MEAN,
+            preprocess::IMAGENET_STD,
+            self.channel_order,
+        );
         let (prob, shape) = self.model.run(data)?;
 
         let (ph, pw) = match shape.len() {
             n if n >= 2 => (shape[n - 2], shape[n - 1]),
             _ => return Err(VisionError::backend(format!("unexpected det output shape {shape:?}"))),
         };
-        if prob.len() < ph * pw {
-            return Err(VisionError::backend("det output smaller than HxW"));
+        let plane = ph
+            .checked_mul(pw)
+            .ok_or_else(|| VisionError::backend(format!("det output shape overflow {shape:?}")))?;
+        if prob.len() < plane {
+            return Err(VisionError::backend(format!(
+                "det output has {} values, shape {shape:?} needs {plane}",
+                prob.len()
+            )));
         }
+        let prob = &prob[..plane];
 
-        let boxes = postprocess::connected_boxes(&prob[..ph * pw], pw, ph, self.bin_threshold, self.min_area);
-        let map_x = self.model.dims().1 as f32 / pw as f32;
-        let map_y = self.model.dims().0 as f32 / ph as f32;
+        let boxes = postprocess::connected_boxes(prob, pw, ph, self.bin_threshold, self.min_area);
+        let map_x = w as f32 / pw as f32;
+        let map_y = h as f32 / ph as f32;
         let (iw, ih) = (frame.image.width() as f32, frame.image.height() as f32);
         let ratio = self.unclip_ratio;
         // 각 박스를 (타이트 원본박스, unclip 팽창 TextBox) 쌍으로. 읽기순서는 타이트 박스로,
         // 크롭·출력은 팽창 박스로 한다(팽창 박스는 줄끼리 Y 로 겹쳐 XY-Cut 투영 분할을 망침).
         let mapped: Vec<(BBox, TextBox)> = boxes
             .into_iter()
-            .map(|(bx, by, bw, bh, score)| {
+            .filter(|&(_, _, bw, bh, _)| bw.min(bh) >= self.min_side)
+            .filter_map(|(bx, by, bw, bh, _)| {
+                // 박스 점수 = 사각형 안 확률맵 평균(PaddleOCR fast 모드와 같은 정의).
+                let score = rect_mean(prob, pw, bx, by, bw, bh);
+                if score < self.box_threshold {
+                    return None;
+                }
                 let x = bx as f32 * map_x / scale;
                 let y = by as f32 * map_y / scale;
                 let w = (bw as f32 * map_x / scale).max(1.0);
                 let h = (bh as f32 * map_y / scale).max(1.0);
+                // 레터박스 패딩 영역에서 나온 박스는 원본 밖이므로 버린다.
+                if x >= iw || y >= ih {
+                    return None;
+                }
                 let tight = BBox::new(x as u32, y as u32, w as u32, h as u32);
                 // DB unclip(DBNet): 수축된 박스를 오프셋 d = area*ratio/perimeter 만큼 바깥으로
                 // 팽창(PaddleOCR 와 동일). 축 정렬 박스에 근사 적용하고 이미지 경계로 자른다.
@@ -171,7 +239,7 @@ impl TextDetector for TractTextDetector {
                 let y1 = (y + h + d).min(ih);
                 let unclipped =
                     BBox::new(x0 as u32, y0 as u32, (x1 - x0).max(1.0) as u32, (y1 - y0).max(1.0) as u32);
-                (tight, TextBox { bbox: unclipped, confidence: score })
+                Some((tight, TextBox { bbox: unclipped, confidence: score }))
             })
             .collect();
         // 연결요소 추출은 래스터 스캔 순서라 단어가 뒤섞인다. XY-Cut 으로 읽기순서(다단·표·
@@ -184,42 +252,248 @@ impl TextDetector for TractTextDetector {
     }
 }
 
+/// 확률맵 `prob`(폭 `pw`)의 사각형 평균.
+fn rect_mean(prob: &[f32], pw: usize, x: usize, y: usize, w: usize, h: usize) -> f32 {
+    let mut sum = 0f64;
+    for row in y..y + h {
+        let start = row * pw + x;
+        sum += prob[start..start + w].iter().map(|&v| v as f64).sum::<f64>();
+    }
+    (sum / (w * h).max(1) as f64) as f32
+}
+
 // ─────────────────────────────────────────────────────────────────
 // 텍스트 인식 (CRNN/SVTR + CTC)
 // ─────────────────────────────────────────────────────────────────
 
+/// 텍스트 줄 인식기(PP-OCR 계열 CTC 모델).
+///
+/// - **사전 계약**: 적재 시 모델 출력 클래스 수를 재서 사전과 맞춘다. 클래스 = 사전 + 1(blank)
+///   이면 그대로, 사전 + 2 이면 PaddleOCR 의 `use_space_char` 규칙대로 마지막 클래스를 공백으로
+///   덧붙인다. 그 밖의 불일치는 적재 오류로 거절한다(엉뚱한 사전으로 조용히 틀리는 것을 막는다).
+/// - **입력 폭 선택**: 크롭을 높이에 맞춰 비율 유지로 늘렸을 때의 폭에 맞는 입력 폭 버킷을
+///   고른다(기본 320, 640, 960, 1280, 1920, 2560, 3200). 고정 폭 하나로 긴 줄을 욱여넣으면
+///   글자가 압축돼 인식이 무너지기 때문이다. 버킷 모델은 처음 쓸 때 한 번 적재해 재사용하고,
+///   적재에 실패한 폭(고정 폭 모델)은 기본 폭으로 대신한다.
+/// - **병렬 인식**: 크롭들을 여러 스레드로 나눠 인식한다(`with_threads`).
 pub struct TractTextRecognizer {
-    model: TractModel,
+    model_path: PathBuf,
     dict: Vec<String>,
+    classes: usize,
+    in_h: usize,
+    base_w: usize,
+    buckets: Vec<usize>,
+    models: Mutex<HashMap<usize, Arc<TractModel>>>,
+    unloadable: Mutex<HashSet<usize>>,
+    channel_order: ChannelOrder,
+    threads: usize,
 }
 
 impl TractTextRecognizer {
-    /// 인식 모델 + 문자 사전 적재. 입력 높이 48, 폭 320 권장(PP-OCRv5).
+    /// 인식 모델 + 문자 사전 적재. 입력 높이 48, 기본 폭 320 권장(PP-OCRv5).
     pub fn new(
         model_path: impl AsRef<Path>,
         dict_path: impl AsRef<Path>,
         (h, w): (usize, usize),
     ) -> Result<Self> {
-        let dict = load_lines(dict_path.as_ref())?;
-        Ok(Self { model: TractModel::load(model_path, h, w)?, dict })
+        let model_path = model_path.as_ref().to_path_buf();
+        let mut dict = load_lines(dict_path.as_ref())?;
+        let base = TractModel::load(&model_path, h, w)?;
+        let shape = base.probe_output_shape()?;
+        let classes = *shape
+            .last()
+            .ok_or_else(|| VisionError::backend(format!("rec output has no dimensions {shape:?}")))?;
+        align_dictionary(&mut dict, classes)
+            .map_err(|e| VisionError::backend(format!("{}: {e}", dict_path.as_ref().display())))?;
+
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+        let mut models = HashMap::new();
+        models.insert(w, Arc::new(base));
+        Ok(Self {
+            model_path,
+            dict,
+            classes,
+            in_h: h,
+            base_w: w,
+            buckets: [1, 2, 3, 4, 6, 8, 10].iter().map(|m| m * w).collect(),
+            models: Mutex::new(models),
+            unloadable: Mutex::new(HashSet::new()),
+            channel_order: PADDLE_CHANNEL_ORDER,
+            threads,
+        })
+    }
+
+    /// 입력 폭 버킷 지정(px). 빈 목록이나 `[기본폭]` 이면 모든 크롭을 기본 폭으로 읽는다.
+    pub fn with_width_buckets(mut self, widths: impl IntoIterator<Item = usize>) -> Self {
+        let mut b: Vec<usize> = widths.into_iter().filter(|&w| w >= 8).collect();
+        b.push(self.base_w);
+        b.sort_unstable();
+        b.dedup();
+        self.buckets = b;
+        self
+    }
+
+    /// 크롭 인식에 쓸 스레드 수(기본 = CPU 수, 최대 8). 1 이면 순차 처리.
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.max(1);
+        self
+    }
+
+    /// 입력 채널 순서(기본 BGR, PaddleOCR 학습 조건).
+    pub fn with_channel_order(mut self, order: ChannelOrder) -> Self {
+        self.channel_order = order;
+        self
+    }
+
+    /// 모델 출력 클래스 수(blank 포함).
+    pub fn classes(&self) -> usize {
+        self.classes
+    }
+
+    /// 공백 클래스 보정까지 반영한 사전.
+    pub fn dictionary(&self) -> &[String] {
+        &self.dict
+    }
+
+    /// 현재 사용 중인 입력 폭 버킷.
+    pub fn width_buckets(&self) -> &[usize] {
+        &self.buckets
+    }
+
+    /// 크롭의 비율 유지 폭에 맞는 가장 작은 버킷(없으면 가장 큰 버킷).
+    fn pick_width(&self, crop: &Crop) -> usize {
+        let need = preprocess::aspect_width(crop.image.width(), crop.image.height(), self.in_h);
+        self.buckets.iter().copied().find(|&b| b >= need).unwrap_or(*self.buckets.last().unwrap_or(&self.base_w))
+    }
+
+    /// 폭 `w` 의 모델(처음이면 적재). 적재할 수 없는 폭이면 기본 폭 모델을 돌려준다.
+    fn model_for(&self, w: usize) -> Result<Arc<TractModel>> {
+        let base = || -> Result<Arc<TractModel>> {
+            self.models
+                .lock()
+                .map_err(|_| VisionError::backend("recognizer model cache poisoned"))?
+                .get(&self.base_w)
+                .cloned()
+                .ok_or_else(|| VisionError::backend("base recognition model missing"))
+        };
+        if self.unloadable.lock().map(|s| s.contains(&w)).unwrap_or(false) {
+            return base();
+        }
+        let mut models = self.models.lock().map_err(|_| VisionError::backend("recognizer model cache poisoned"))?;
+        if let Some(m) = models.get(&w) {
+            return Ok(m.clone());
+        }
+        match TractModel::load(&self.model_path, self.in_h, w) {
+            Ok(m) => {
+                let m = Arc::new(m);
+                models.insert(w, m.clone());
+                Ok(m)
+            }
+            Err(_) => {
+                drop(models);
+                if let Ok(mut s) = self.unloadable.lock() {
+                    s.insert(w);
+                }
+                base()
+            }
+        }
+    }
+
+    fn recognize_one(&self, model: &TractModel, crop: &Crop) -> Result<Recognized> {
+        let (h, w) = model.dims();
+        let data = preprocess::fixed_height_chw_ordered(&crop.image, h, w, self.channel_order);
+        let (probs, shape) = model.run(data)?;
+        let (t, c) = match shape.len() {
+            n if n >= 2 => (shape[n - 2], shape[n - 1]),
+            _ => return Err(VisionError::backend(format!("unexpected rec output shape {shape:?}"))),
+        };
+        let need = t
+            .checked_mul(c)
+            .ok_or_else(|| VisionError::backend(format!("rec output shape overflow {shape:?}")))?;
+        if probs.len() < need {
+            return Err(VisionError::backend(format!(
+                "rec output has {} values, shape {shape:?} needs {need}",
+                probs.len()
+            )));
+        }
+        if c != self.classes {
+            return Err(VisionError::backend(format!(
+                "rec output has {c} classes, expected {} (width {w})",
+                self.classes
+            )));
+        }
+        let (text, conf) = postprocess::ctc_greedy_decode(&probs, t, c, &self.dict);
+        Ok(Recognized { text: text.trim().to_string(), confidence: conf, bbox: crop.bbox })
     }
 }
 
 impl TextRecognizer for TractTextRecognizer {
     fn recognize(&self, crops: &[Crop]) -> Result<Vec<Recognized>> {
-        let (h, w) = self.model.dims();
-        let mut out = Vec::with_capacity(crops.len());
-        for crop in crops {
-            let data = preprocess::fixed_height_chw(&crop.image, h, w);
-            let (logits, shape) = self.model.run(data)?;
-            let (t, c) = match shape.len() {
-                n if n >= 2 => (shape[n - 2], shape[n - 1]),
-                _ => return Err(VisionError::backend(format!("unexpected rec output shape {shape:?}"))),
-            };
-            let (text, conf) = postprocess::ctc_greedy_decode(&logits, t, c, &self.dict);
-            out.push(Recognized { text, confidence: conf, bbox: crop.bbox });
+        if crops.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        // 폭 버킷별 모델을 먼저 확보한다(적재는 순차, 추론은 병렬).
+        let mut by_width: HashMap<usize, Arc<TractModel>> = HashMap::new();
+        let mut plan = Vec::with_capacity(crops.len());
+        for crop in crops {
+            let w = self.pick_width(crop);
+            if let std::collections::hash_map::Entry::Vacant(e) = by_width.entry(w) {
+                e.insert(self.model_for(w)?);
+            }
+            plan.push(w);
+        }
+
+        let threads = self.threads.min(crops.len());
+        if threads <= 1 {
+            return crops
+                .iter()
+                .zip(&plan)
+                .map(|(c, w)| self.recognize_one(&by_width[w], c))
+                .collect();
+        }
+        let mut slots: Vec<Option<Result<Recognized>>> = (0..crops.len()).map(|_| None).collect();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..threads)
+                .map(|k| {
+                    let (by_width, plan) = (&by_width, &plan);
+                    s.spawn(move || {
+                        (k..crops.len())
+                            .step_by(threads)
+                            .map(|i| (i, self.recognize_one(&by_width[&plan[i]], &crops[i])))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            // 패닉한 작업자의 칸은 비어 남고, 아래에서 오류로 바뀐다.
+            for h in handles {
+                if let Ok(done) = h.join() {
+                    for (i, r) in done {
+                        slots[i] = Some(r);
+                    }
+                }
+            }
+        });
+        slots
+            .into_iter()
+            .map(|s| s.unwrap_or_else(|| Err(VisionError::backend("recognition worker panicked"))))
+            .collect()
+    }
+}
+
+/// 모델 출력 클래스 수에 사전을 맞춘다. 클래스 = 사전 + 1 이면 그대로, + 2 이면 공백을 덧붙인다.
+pub fn align_dictionary(dict: &mut Vec<String>, classes: usize) -> std::result::Result<(), String> {
+    if classes == dict.len() + 1 {
+        Ok(())
+    } else if classes == dict.len() + 2 {
+        dict.push(" ".to_string());
+        Ok(())
+    } else {
+        Err(format!(
+            "dictionary has {} entries but the model outputs {classes} classes \
+             (expected entries + 1 for blank, or + 2 with a trailing space class). \
+             Use the dictionary shipped with this recognition model.",
+            dict.len()
+        ))
     }
 }
 
@@ -280,12 +554,19 @@ impl Classifier for TractClassifier {
 /// 폰을 옆으로 들고 찍은 화면 사진처럼 통째로 회전된 입력을 정상화한다.
 pub struct TractDocOrientation {
     model: TractModel,
+    channel_order: ChannelOrder,
 }
 
 impl TractDocOrientation {
     /// 방향 분류 모델 적재(입력 224x224 권장).
     pub fn new(model_path: impl AsRef<Path>, (h, w): (usize, usize)) -> Result<Self> {
-        Ok(Self { model: TractModel::load(model_path, h, w)? })
+        Ok(Self { model: TractModel::load(model_path, h, w)?, channel_order: PADDLE_CHANNEL_ORDER })
+    }
+
+    /// 입력 채널 순서(기본 BGR, PaddleOCR 학습 조건).
+    pub fn with_channel_order(mut self, order: ChannelOrder) -> Self {
+        self.channel_order = order;
+        self
     }
 
     /// 추정 회전 각도(0/90/180/270) — 이미지가 시계방향으로 그만큼 돌아가 있다는 의미.
@@ -297,8 +578,14 @@ impl TractDocOrientation {
     /// 입력에선 오분류가 잦아, 신뢰도로 게이팅해 저신뢰면 회전을 보류하는 데 쓴다.
     pub fn predict_conf(&self, frame: &Frame) -> Result<(u32, f32)> {
         let (h, w) = self.model.dims();
-        let data =
-            preprocess::resize_chw(&frame.image, h, w, preprocess::IMAGENET_MEAN, preprocess::IMAGENET_STD);
+        let data = preprocess::resize_chw_ordered(
+            &frame.image,
+            h,
+            w,
+            preprocess::IMAGENET_MEAN,
+            preprocess::IMAGENET_STD,
+            self.channel_order,
+        );
         let (logits, _) = self.model.run(data)?;
         let probs = postprocess::softmax(&logits);
         let (idx, conf) = postprocess::argmax(&probs);
@@ -463,82 +750,26 @@ fn load_lines(path: &Path) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-// ── 고수준 이미지 OCR 파이프라인 (CLI·Python 바인딩 공용) ────────────
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn round32(n: usize) -> usize {
-    (((n + 16) / 32) * 32).max(32)
-}
-
-/// 프레임 크기에 비례한 검출 입력 (h, w) — 긴 변을 det_long 에 맞추고 32 배수로(DBNet 1/32).
-fn det_shape(frame: &Frame, det_long: usize) -> (usize, usize) {
-    let (iw, ih) = (frame.image.width() as f32, frame.image.height() as f32);
-    let long = iw.max(ih).max(1.0);
-    let s = det_long as f32 / long;
-    (round32((ih * s) as usize), round32((iw * s) as usize))
-}
-
-/// 인식 결과 중 비어있지 않고 고신뢰(>=0.8)인 영역 수 — 방향 판정 척도(거꾸로/옆이면 바닥).
-fn orient_score(rs: &[Recognized]) -> usize {
-    rs.iter().filter(|r| !r.text.trim().is_empty() && r.confidence >= 0.8).count()
-}
-
-/// 고수준 이미지 OCR — 검출·인식 모델·사전 경로와 옵션으로 인식 결과를 돌려준다(검출 + 인식
-/// 합성). DB unclip 과 XY-Cut 읽기순서는 기본 적용된다.
-///
-/// `auto_rotate` 가 참이면 0/90/180/270° 중 OCR 신뢰도(고신뢰 영역 수)가 가장 높은 방향을 자동
-/// 선택한다 — 폰을 옆으로 들고 찍은 화면 사진처럼 통째 회전된 입력에 견고하다(회전 분류기는
-/// 방향을 자주 틀려, 분류기 대신 인식 점수를 척도로 쓴다). 똑바로 선 입력은 0° 한 번만 보고
-/// 빠르게 통과하고, 0° 가 잘 안 읽힐 때만 네 방향을 모두 시도한다.
-///
-/// `det_long` 은 검출 입력의 긴 변 목표 px(입력 크기에 비례, 32 배수). 고해상 사진을 작은
-/// 고정 입력에 욱여넣어 글자가 뭉개지는 것을 막는다. 검출·인식 모델은 호출마다 새로 적재한다.
-pub fn recognize_image_auto(
-    frame: &Frame,
-    det_model: impl AsRef<Path>,
-    rec_model: impl AsRef<Path>,
-    dict: impl AsRef<Path>,
-    auto_rotate: bool,
-    det_long: usize,
-) -> Result<Vec<Recognized>> {
-    let (det_model, rec_model, dict) = (det_model.as_ref(), rec_model.as_ref(), dict.as_ref());
-    let build = |f: &Frame| -> Result<OcrEngine<TractTextDetector, TractTextRecognizer>> {
-        let (h, w) = det_shape(f, det_long);
-        Ok(OcrEngine::new(
-            TractTextDetector::new(det_model, (h, w))?,
-            TractTextRecognizer::new(rec_model, dict, (48, 320))?,
-        ))
-    };
-
-    let eng = build(frame)?; // 0°/180° 형상
-    let r0 = eng.read(frame)?;
-    // 방향 보정 안 함, 또는 0° 가 충분히 잘 읽히면(흔한 경우) 그대로 채택.
-    if !auto_rotate || orient_score(&r0) >= 8 {
-        return Ok(r0);
+    #[test]
+    fn dictionary_alignment_rules() {
+        let mut d = vec!["a".to_string(), "b".to_string()];
+        assert!(align_dictionary(&mut d, 3).is_ok());
+        assert_eq!(d.len(), 2);
+        assert!(align_dictionary(&mut d, 4).is_ok());
+        assert_eq!(d.last().map(String::as_str), Some(" "), "trailing space class appended");
+        let mut d = vec!["a".to_string()];
+        assert!(align_dictionary(&mut d, 7).is_err(), "mismatched dictionary is rejected");
     }
-    // 0° 가 부실하면 90/180/270 까지 인식해 가장 잘 읽히는 방향을 고른다.
-    let rot = |d: u32| -> Frame {
-        let img = match d {
-            90 => frame.image.rotate90(),
-            180 => frame.image.rotate180(),
-            270 => frame.image.rotate270(),
-            _ => frame.image.clone(),
-        };
-        Frame::new(img, frame.index, frame.timestamp)
-    };
-    let f180 = rot(180);
-    let r180 = eng.read(&f180)?; // 0/180 은 같은 형상 → 같은 엔진 재사용
-    let f90 = rot(90);
-    let f270 = rot(270);
-    let eng_p = build(&f90)?; // 90/270 은 회전 형상 → 새 엔진(1 회만 적재)
-    let r90 = eng_p.read(&f90)?;
-    let r270 = eng_p.read(&f270)?;
-    // 0° 우선(동점 시 유지), 나머지 중 고신뢰 영역이 가장 많은 방향 선택.
-    let mut best = (orient_score(&r0), r0);
-    for r in [r90, r180, r270] {
-        let s = orient_score(&r);
-        if s > best.0 {
-            best = (s, r);
-        }
+
+    #[test]
+    fn rect_mean_averages_inside_box() {
+        // 4x2 맵, 왼쪽 2x2 는 1.0, 오른쪽은 0.0
+        let p = [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+        assert!((rect_mean(&p, 4, 0, 0, 2, 2) - 1.0).abs() < 1e-6);
+        assert!((rect_mean(&p, 4, 0, 0, 4, 2) - 0.5).abs() < 1e-6);
     }
-    Ok(best.1)
 }

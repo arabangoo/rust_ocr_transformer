@@ -49,17 +49,20 @@ mod python;
 pub use emit::{to_json, to_plain, to_srt};
 pub use engine::{crop_regions, OcrEngine};
 pub use error::{OcrError, Result, VisionError};
-pub use sampler::{ssim, SamplingGate};
+pub use sampler::{ssim, Roi, SamplingGate};
 pub use tasks::{Classifier, LayoutAnalyzer, ObjectDetector, Segmenter, TextDetector, TextRecognizer};
 pub use temporal::TemporalMerger;
+pub use preprocess::ChannelOrder;
 pub use types::{
-    BBox, Classification, Crop, Detection, Frame, FrameAnalysis, LayoutRegion, Mask, Recognized,
-    Segment, TextBox, Timestamp,
+    BBox, Classification, Crop, Detection, Frame, FrameAnalysis, LayoutRegion, Mask, OcrOutput,
+    Recognized, Segment, TextBox, Timestamp,
 };
 
 // 순수 Rust 추론 백엔드(tract) — feature 활성 시 노출.
 #[cfg(feature = "tract")]
+pub use backends::session::{recognize_image_auto, OcrConfig, OcrSession};
+#[cfg(feature = "tract")]
 pub use backends::tract::{
-    recognize_image_auto, TractClassifier, TractDocOrientation, TractModel, TractObjectDetector,
-    TractTextDetector, TractTextRecognizer,
+    TractClassifier, TractDocOrientation, TractModel, TractObjectDetector, TractTextDetector,
+    TractTextRecognizer,
 };

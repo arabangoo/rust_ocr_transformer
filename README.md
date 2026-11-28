@@ -35,6 +35,7 @@ This document is the **developer manual** for the library. It covers the design 
 14. [Build, Feature Combinations, and Testing](#14-build-feature-combinations-and-testing)
 15. [Directory Layout](#15-directory-layout)
 16. [License](#16-license)
+17. [Changelog](#17-changelog)
 
 ---
 
@@ -60,32 +61,30 @@ What this framework produces is **structured vision results**, up to "what is wh
 ### Rust library (OCR)
 
 ```rust
-use rust_ocr_transformer::{Frame, OcrEngine, TractTextDetector, TractTextRecognizer};
+use rust_ocr_transformer::OcrSession;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Load a single image (for video, feed a frame stream into the same engine)
-    let frame = Frame::from_path("page.png")?;
+    // Load the models once. The session validates the dictionary against the model
+    // and reuses the loaded models for every image you pass in.
+    let session = OcrSession::new("models/det.onnx", "models/rec.onnx", "models/dict.txt")?;
 
-    // detector (input 736x1280) + recognizer (input 48x320) + character dictionary
-    let detector = TractTextDetector::new("models/det.onnx", (736, 1280))?;
-    let recognizer = TractTextRecognizer::new("models/rec.onnx", "models/dict.txt", (48, 320))?;
-    let engine = OcrEngine::new(detector, recognizer);
-
-    // detect -> crop -> recognize
-    for r in engine.read(&frame)? {
-        println!("[{:.2}] ({},{}) {}", r.confidence, r.bbox.x, r.bbox.y, r.text);
+    for path in ["page1.png", "page2.png"] {
+        let out = session.recognize_path(path, /* auto_rotate */ false)?;
+        for r in &out.regions {
+            println!("[{:.2}] ({},{}) {}", r.confidence, r.bbox.x, r.bbox.y, r.text);
+        }
     }
     Ok(())
 }
 ```
 
-See [section 11](#11-model-preparation-onnx-models-and-dictionaries) for how to obtain the model and dictionary files.
+If you need full control over each stage, compose the task traits yourself with `OcrEngine::new(detector, recognizer)` ([section 6.2](#62-ocrengine-composing-the-ocr-task)). See [section 11](#11-model-preparation-onnx-models-and-dictionaries) for how to obtain the model and dictionary files.
 
 ### CLI
 
 ```bash
 cargo build --release --features cli
-./target/release/roct image page.png \
+./target/release/roct image page1.png page2.png \
   --det-model models/det.onnx --rec-model models/rec.onnx --dict models/dict.txt
 ```
 
@@ -95,9 +94,9 @@ cargo build --release --features cli
 import json
 import rust_ocr_transformer as roct
 
-# Image OCR: pass model/dict paths, get recognition results as JSON
-out = roct.recognize_image("page.png", "models/det.onnx", "models/rec.onnx", "models/dict.txt")
-for r in json.loads(out):
+# Load the models once, then reuse the session for many images
+session = roct.OcrSession("models/det.onnx", "models/rec.onnx", "models/dict.txt")
+for r in json.loads(session.recognize("page.png")):
     print(r["confidence"], r["text"])
 ```
 
@@ -109,7 +108,7 @@ for r in json.loads(out):
 
 ```toml
 [dependencies]
-rust_ocr_transformer = { git = "https://github.com/arabangoo/rust_ocr_transformer", tag = "v0.2.2" }
+rust_ocr_transformer = { git = "https://github.com/arabangoo/rust_ocr_transformer", tag = "v0.3.0" }
 ```
 
 ### Feature list
@@ -178,6 +177,15 @@ pub struct Classification { pub label: String, pub score: f32 }                 
 pub struct LayoutRegion { pub bbox: BBox, pub kind: String, pub score: f32 }    // layout
 pub struct Mask        { pub width: u32, pub height: u32, pub classes: Vec<u8> }// segmentation
 
+/// One image's OCR result from OcrSession. Boxes are always in the ORIGINAL image's
+/// coordinates, even when the image was rotated before reading.
+pub struct OcrOutput {
+    pub rotation: u32,             // degrees the image was rotated clockwise before reading (0/90/180/270)
+    pub width:    u32,             // original image width
+    pub height:   u32,             // original image height
+    pub regions:  Vec<Recognized>, // in reading order
+}
+
 /// Combined analysis of one frame: a structured-output container that gathers multiple task outputs.
 pub struct FrameAnalysis {
     pub recognized:      Vec<Recognized>,
@@ -241,7 +249,18 @@ fn fixed_height_chw(img: &DynamicImage, in_h: usize, in_w: usize) -> Vec<f32>
 
 // force square/fixed-size resize (ignore aspect ratio) + per-channel normalization -> NCHW (for global-structure models like classification / orientation)
 fn resize_chw(img: &DynamicImage, in_h: usize, in_w: usize, mean: [f32;3], std: [f32;3]) -> Vec<f32>
+
+// the same three functions with an explicit channel order: letterbox_chw_ordered,
+// resize_chw_ordered, fixed_height_chw_ordered (last argument: ChannelOrder::Rgb | ChannelOrder::Bgr)
+pub enum ChannelOrder { Rgb, Bgr }
+
+// width a crop gets when resized to height in_h with its aspect ratio kept (used to pick the recognizer width)
+fn aspect_width(img_w: u32, img_h: u32, in_h: usize) -> usize
 ```
+
+The unsuffixed functions keep RGB order for backward compatibility. The PaddleOCR backends use BGR, which is the order PaddleOCR models are trained and served with (OpenCV decoding).
+
+`fixed_height_chw` never clips: when the aspect-preserving width exceeds `in_w`, the line is **squeezed horizontally**. Strong squeezing smears glyphs and leaves fewer CTC time steps (width / 8) than characters, which is why `TractTextRecognizer` picks an input width that fits each crop ([section 7](#7-per-task-behavior-and-maturity)).
 
 ### 6.4 Postprocessing (`postprocess`)
 
@@ -252,7 +271,7 @@ fn softmax(logits: &[f32]) -> Vec<f32>            // numerically stable softmax
 fn argmax(v: &[f32]) -> (usize, f32)              // top-1 (index, value)
 fn iou(a: &BBox, b: &BBox) -> f32                 // intersection over union
 fn nms(boxes: &[(BBox, f32)], iou_threshold: f32) -> Vec<usize>   // non-maximum suppression -> kept indices
-fn ctc_greedy_decode(logits: &[f32], t: usize, c: usize, dict: &[String]) -> (String, f32)  // CTC
+fn ctc_greedy_decode(probs: &[f32], t: usize, c: usize, dict: &[String]) -> (String, f32)  // CTC; input must be per-step probabilities, never panics on a short tensor
 fn connected_boxes(prob: &[f32], w: usize, h: usize, threshold: f32, min_area: usize)
     -> Vec<(usize, usize, usize, usize, f32)>     // DB detection post-processing (connected-component boxes)
 fn reading_order(boxes: &[BBox]) -> Vec<usize>   // indices sorting detection boxes into reading order (top-to-bottom rows, left-to-right within a row)
@@ -281,7 +300,7 @@ pub type Result<T> = std::result::Result<T, VisionError>;
 
 | Task | trait / backend | Status |
 |---|---|---|
-| Text detection + recognition (OCR) | `TextDetector`/`TextRecognizer`, `TractTextDetector`/`TractTextRecognizer`, `OcrEngine` | **Verified working.** End-to-end verified on real screen photos (phone-shot 4000x3000) with a PP-OCRv5 Korean model. Includes DB unclip, reading-order sorting, adaptive detection resolution, and automatic orientation correction (see [Screen Capture and Photo OCR](#94-screen-capture-and-photo-ocr)). |
+| Text detection + recognition (OCR) | `TextDetector`/`TextRecognizer`, `TractTextDetector`/`TractTextRecognizer`, `OcrEngine`, `OcrSession` | **Verified working.** End-to-end verified on real screen photos (phone-shot 4000x3000) with a PP-OCRv5 Korean model, and covered by real-model regression tests (`tests/real_models.rs`). Includes dictionary validation, width-adaptive recognition, DB unclip and box filtering, reading-order sorting, and automatic orientation correction with original-frame coordinates (see [Screen Capture and Photo OCR](#94-screen-capture-and-photo-ocr)). |
 | Image classification | `Classifier`, `TractClassifier` | Compiles and structurally complete, **accuracy not verified with a real model** |
 | Object detection | `ObjectDetector`, `TractObjectDetector` | Compiles. **Assumes an output layout of `[N,6]` = (x1,y1,x2,y2,score,cls)**, which varies by model, so verify and adapt |
 | Layout analysis | `LayoutAnalyzer` | **Trait definition only** (a specialization of object detection with layout labels) |
@@ -290,14 +309,17 @@ pub type Result<T> = std::result::Result<T, VisionError>;
 
 Verification and limitation notes:
 
-- **OCR accuracy is sensitive to dictionary alignment.** The recognition model's class indices and the character dictionary must correspond 1:1. You must use the dedicated dictionary shipped with the model; a mismatched dictionary shifts every character (feeding a Chinese dictionary to a Korean model turns Hangul into Chinese characters, for example). See [section 11](#11-model-preparation-onnx-models-and-dictionaries).
+- **The dictionary is validated against the model at load time.** The recognition model's class indices and the character dictionary must correspond 1:1, so `TractTextRecognizer::new` runs the model once and compares its class count with the dictionary. `classes = entries + 1` (blank) is accepted as is. `classes = entries + 2` means the model has PaddleOCR's trailing space class, so a space is appended to the dictionary; before 0.3.0 that class was silently dropped and every space between words disappeared. Any other count is a load error, because a dictionary from another model or language shifts every character (a Chinese dictionary on a Korean model turns Hangul into Chinese characters). See [section 11](#11-model-preparation-onnx-models-and-dictionaries).
+- **The recognizer picks an input width per crop.** A line crop is resized to height 48 with its aspect ratio kept, and the smallest width bucket that fits is used (default 320, 640, 960, 1280, 1920, 2560, 3200; set with `with_width_buckets`). Each bucket model is loaded the first time it is needed and reused afterwards; if the model cannot be loaded at a width (a fixed-width model), the base width is used instead. Forcing every line into width 320 squeezed long lines until recognition returned nothing and dropped digits from amounts and dates. Crops are recognized on several threads (`with_threads`, default = CPU count up to 8).
+- **Detection boxes are filtered.** A box is kept only when its shorter side is at least 3 px in the detection map and the mean probability inside its rectangle is at least 0.6 (`with_box_threshold`, the same definition as PaddleOCR's `det_db_box_thresh`). This removes the dot-sized boxes that used to produce stray characters. `OcrSession` also drops results whose text is empty or whose confidence is below 0.5 (`OcrConfig::min_text_confidence`).
 - **DB unclip is applied.** DB detection predicts a region shrunk relative to the glyphs, so before cropping, boxes are re-expanded the same way as PaddleOCR (offset `d = area×ratio/perimeter`, default ratio 1.5) to prevent glyph edges (especially the first character) from being clipped. Tune it with `TractTextDetector::with_unclip(ratio)`. On clean Korean, accuracy dropped noticeably from glyph clipping without unclip and was measured to normalize once applied.
-- **Reading-order sorting (XY-Cut).** Connected-component extraction follows raster-scan order, so words come out scrambled. The detector recovers reading order with a recursive XY-Cut (`postprocess::xy_cut_order`): it projects boxes onto Y to cut horizontal bands (rows), then projects each band onto X to cut vertical columns, recursively, so even complex layouts (multi-column, tables, side-by-side panels such as a table plus its description) read the left column fully before moving to the next (the effect is confirmed on the panel structure of screen photos straightened with `--auto-rotate`). Sorting uses the tight boxes before unclip, because expanded boxes overlap between lines and interfere with the projection split. Adjust the split gap with `with_xycut_gap`; a simple line-grouping version (`reading_order`) also remains in the public API.
+- **Reading-order sorting (XY-Cut).** Connected-component extraction follows raster-scan order, so words come out scrambled. The detector recovers reading order with a recursive XY-Cut (`postprocess::xy_cut_order`): it projects boxes onto Y to cut horizontal bands (rows), then projects each band onto X to cut vertical columns, recursively, so even complex layouts (multi-column, tables, side-by-side panels such as a table plus its description) read the left column fully before moving to the next (the effect is confirmed on the panel structure of screen photos straightened with `--auto-rotate`). Sorting uses the tight boxes before unclip, because expanded boxes overlap between lines and interfere with the projection split. Adjust the split gap with `with_xycut_gap`; a simple line-grouping version (`reading_order`) also remains in the public API. Note one limit of the rule-based cut: when two columns have lines on exactly the same rows with gaps between the rows, the Y cut comes first and the page is read row by row across both columns. That is the right order for a key-value table and the wrong order for a two-column article, and projection alone cannot tell them apart.
 - **Detection boxes are axis-aligned** (no rotated unclip). This is sufficient for horizontal subtitles and on-screen text, but skewed individual lines are a target for future work.
-- **Adaptive detection resolution.** The detection input is sized in proportion to the input image (CLI `--det-long`, the target long-side px, a multiple of 32). This prevents glyphs from being smeared when a high-resolution photo is forced into a small fixed input (for example 736x1280). The recognition input is fixed at 48x320 (very wide lines may be clipped).
-- **Automatic orientation correction.** A screen photo shot with the phone held sideways is entirely rotated. CLI `--auto-rotate` picks, among 0/90/180/270 degrees, the orientation with the highest OCR confidence and straightens it. The orientation classifier (PP-LCNet doc-ori) frequently gets the direction wrong (especially 90 vs 270) on out-of-distribution inputs like screen photos, so instead of the classifier we use the recognition score directly as the metric (exploiting the fact that recognition confidence bottoms out when the input is upside down). A straight input is checked at 0 degrees once and passes quickly; all four orientations are tried only when it does not read well.
-- **Remaining limitation: small, dense text.** Small form text loses accuracy at the resolution limit. Raising `--det-long` (slower) or super-resolution preprocessing is future work. Large and medium text (titles, descriptions, paragraphs) is confirmed to be recognized accurately on real screen photos.
-- **Speed.** The CLI currently loads and optimizes the model on every call (loading the 88MB server det alone takes tens of seconds). For large batches, use the lightweight mobile det, or a batch mode (future) that loads the model once and processes many images.
+- **Detection resolution has an upper bound and no upscaling by default.** The long side of the detection input is the image's own long side, capped at `det_long` (default 1600, rounded to a multiple of 32), so high-resolution photos are reduced but small screenshots are not enlarged. The short side is rounded up to a multiple of 128 and the rest is letterbox padding, which keeps the number of distinct detector shapes (and model loads) small. Set `OcrConfig::upscale = true` (CLI `--upscale`) to enlarge small images up to `det_long`, which can help very small glyphs at the cost of detection time.
+- **Automatic orientation correction.** A screen photo shot with the phone held sideways is entirely rotated. `auto_rotate` picks, among 0/90/180/270 degrees, the orientation whose high-confidence (0.8 or more) regions contain the most characters. The orientation classifier (PP-LCNet doc-ori) frequently gets the direction wrong (especially 90 vs 270) on out-of-distribution inputs like screen photos, so the recognition score is used as the metric instead (recognition confidence bottoms out when the input is sideways or upside down). The 0-degree read is accepted without trying other directions when at least 8 regions are confident, or when at least 70% of the regions are confident and the mean confidence is 0.85 or more; before 0.3.0 the rule was "8 confident regions" only, so an upright image with a few lines always paid for four reads. **Boxes are returned in the original image's coordinates** and `OcrOutput::rotation` reports the rotation that was applied.
+- **Remaining limitation: small, dense text.** Small form text loses accuracy at the resolution limit. `--upscale` or a higher `--det-long` helps at the cost of time; super-resolution preprocessing is not planned as a default because restored images can contain strokes that were not in the original.
+- **Speed.** Use `OcrSession` (Rust, Python, or the CLI with several paths) so the models are loaded once. Loading the 88MB server detector takes tens of seconds per shape, so the mobile detector is the practical choice for large batches. Detection inference is the largest cost per image; see the measurements in the [changelog](#17-changelog).
+- **Channel order.** PaddleOCR models are trained and served on OpenCV's BGR images, so the PaddleOCR backends feed BGR (`ChannelOrder::Bgr`, configurable). On our synthetic regression set the BGR and RGB results were identical, so this follows the training condition rather than a measured gain.
 - **Dynamic-input ONNX handling.** PaddleOCR ONNX has dynamic input dimensions, so the backend statically fixes the raw proto's input dimensions at load time before parsing. tract was confirmed able to run both detection (DB) and recognition (CRNN/SVTR).
 
 ---
@@ -311,22 +333,35 @@ What makes text extraction from video different: instead of recognizing every fr
 If the structural similarity (SSIM) to the previous keyframe is high enough, the frame is dropped. In a 30fps video, subtitles change only a few frames per second, so the pass rate can be lowered to single-digit percent, cutting the recognition calls themselves.
 
 ```rust
-let mut gate = SamplingGate::new(0.98);        // threshold (higher drops fewer). with_scale adjusts the comparison size
+let mut gate = SamplingGate::new(0.98)         // threshold (higher drops fewer). with_scale adjusts the comparison size
+    .with_roi(Roi { x: 0.0, y: 0.75, width: 1.0, height: 0.25 }) // optional: compare only the subtitle band
+    .with_blocks(4)                            // optional: judge by the most-changed of 4x4 cells
+    .with_max_interval(2_000);                 // optional: admit at least once every 2 s (frame timestamps)
 if gate.admit(&frame) {                        // true = admit (new frame), false = skip (same as previous)
     // OCR only this frame
 }
 ssim(&gray_a, &gray_b) -> f64                  // global SSIM of two grayscale images
 ```
 
+A single SSIM over the whole downscaled frame barely moves when only a small subtitle changes, so a gate with default settings can skip a real subtitle change. Restricting the comparison to the subtitle region (`with_roi`) or using the lowest cell SSIM (`with_blocks`) keeps small changes visible. `with_max_interval` is a safety net that re-reads a frame periodically even when nothing seems to change. The defaults are unchanged from earlier versions (global SSIM, no forced admits).
+
 ### 8.2 Temporal merging
 
 Recognition results from adjacent frames that pass the gate may be nearly the same text. Using normalized Levenshtein similarity, "a continuous run of the same subtitle" is merged into a single `(start, end, text)` segment.
 
 ```rust
-let mut merger = TemporalMerger::new(0.8);     // similarity threshold
-if let Some(seg) = merger.push(timestamp, text) { /* subtitle changed -> finalize the previous segment */ }
-let last = merger.finish();                     // end of stream -> flush the last segment
+let mut merger = TemporalMerger::new(0.8)       // similarity threshold
+    .with_max_gap(10_000);                       // optional: split identical text seen again after 10 s
+if let Some(seg) = merger.push_scored(timestamp, text, confidence) { /* subtitle changed -> previous segment */ }
+let last = merger.finish_at(video_end);          // end of stream -> close the last segment at the video's end
 ```
+
+Timing and text rules:
+
+- A segment ends at the time the change was **first observed** (a different text or an empty observation). Frames skipped by the gate were judged identical to the keyframe, so the subtitle was still on screen until then. `finish()` closes the last segment at its last observation; use `finish_at(t)` when the stream end time is known.
+- An empty (or whitespace) text closes the open segment: it is read as "no subtitle on screen". If an OCR miss should not end a subtitle, do not push empty results.
+- A timestamp earlier than the previous observation is ignored and counted (`out_of_order()`).
+- The segment text is the **weighted medoid** of the observed strings: the observed string with the smallest confidence-weighted edit distance to all others. A single misread does not take over the segment just because it is longer (before 0.3.0 the longest string won, so one extra digit could replace a correct amount).
 
 ### 8.3 Output serialization (`emit`)
 
@@ -348,7 +383,7 @@ cargo build --release --features cli
 
 | Subcommand | Arguments | Behavior |
 |---|---|---|
-| `image` | `<path>` `--det-model` `--rec-model` `--dict` `[--auto-rotate]` `[--det-long N]` | image OCR (detection + recognition). `--auto-rotate` for automatic orientation correction, `--det-long` for detection resolution (long-side px, default 1600). Prints results as `[score] (x,y,w,h) text`. |
+| `image` | `<path>...` `--det-model` `--rec-model` `--dict` `[--auto-rotate]` `[--det-long N]` `[--upscale]` `[--min-confidence F]` `[--json]` | image OCR (detection + recognition) for one or more images; the models are loaded once for all of them. `--auto-rotate` for automatic orientation correction, `--det-long` for the detection long-side cap (default 1600), `--upscale` to enlarge small images up to that cap, `--min-confidence` to drop weak results (default 0.5). Prints `[score] (x,y,w,h) text` per region (with a `== path` header when several images are given), or one JSON object per image with `--json`. Boxes are in original image coordinates. |
 | `classify` | `<path>` `--model` `--labels` | image classification (top-k) |
 | `ssim` | `<a> <b>` | prints the structural similarity of two images (the sampling-gate metric) |
 | `srt` | `<segments.json>` | time-segment JSON -> SRT subtitles (stdout) |
@@ -357,6 +392,10 @@ cargo build --release --features cli
 ```bash
 # Image OCR (a straight input like a scan/screenshot)
 roct image page.png --det-model models/det.onnx --rec-model models/rec.onnx --dict models/dict.txt
+
+# Many images in one process, JSON lines with rotation and original size
+roct image shots/*.png --json --auto-rotate \
+  --det-model models/det.onnx --rec-model models/rec.onnx --dict models/dict.txt
 
 # Image classification (model + label list)
 roct classify cat.jpg --model models/cls.onnx --labels models/imagenet.txt
@@ -367,10 +406,10 @@ roct srt segments.json > out.srt
 
 ### 9.4 Screen Capture and Photo OCR
 
-For a phone-shot screen photo or a high-resolution capture, two things are decisive: orientation and detection resolution. Use `--auto-rotate` to straighten the orientation automatically, and `--det-long` to raise the detection resolution to match the input size.
+For a phone-shot screen photo or a high-resolution capture, two things are decisive: orientation and detection resolution. Use `--auto-rotate` to straighten the orientation automatically, and `--det-long` to set how far a large photo is reduced for detection.
 
 ```bash
-# Screen-photo OCR (automatic orientation correction + input-proportional resolution)
+# Screen-photo OCR (automatic orientation correction, detection long side capped at 1600)
 roct image photo.jpg \
   --det-model models/det.onnx --rec-model models/rec.onnx --dict models/dict.txt \
   --auto-rotate --det-long 1600
@@ -378,9 +417,9 @@ roct image photo.jpg \
 
 Behavior and options:
 
-- **`--auto-rotate`**: picks, among 0/90/180/270 degrees, the orientation with the highest OCR confidence (the number of high-confidence regions). A straight input is checked at 0 degrees once and passes quickly; all four orientations are tried only when 0 degrees does not read well.
-- **`--det-long N`**: the target long-side px of the detection input (rounded to a multiple of 32, default 1600). Raise it when small text is not detected (slower).
-- **Fine tuning**: the DB unclip ratio (default 1.5) and the XY-Cut split gap (default 8) are adjusted through the Rust API builders (`TractTextDetector::with_unclip` / `with_xycut_gap`).
+- **`--auto-rotate`**: picks, among 0/90/180/270 degrees, the orientation whose confident regions contain the most characters. A straight input is checked at 0 degrees once and passes quickly; all four orientations are tried only when 0 degrees does not read well. The printed boxes are in the coordinates of the file you passed in, and `--json` reports the applied `rotation`.
+- **`--det-long N`**: the upper bound of the detection input's long side (rounded to a multiple of 32, default 1600). Images smaller than this are detected at their own size unless `--upscale` is given.
+- **Fine tuning**: the DB unclip ratio (default 1.5), the box score threshold (default 0.6), and the XY-Cut split gap (default 8) are set through `OcrConfig` or the detector builders (`TractTextDetector::with_unclip` / `with_box_threshold` / `with_xycut_gap`).
 - **Speed**: the large server det is slow to load. For large batches, using the lightweight mobile det to quickly find the orientation is practical. See [section 11](#11-model-preparation-onnx-models-and-dictionaries) for the detection/recognition models and dictionaries.
 
 ---
@@ -389,7 +428,7 @@ Behavior and options:
 
 Built with **abi3 (stable ABI)**, so a single wheel is compatible with Python 3.9+ (a pure-Rust wheel with no C++ runtime dependency).
 
-From Python you call image OCR (`recognize_image`) and the core utilities. The caller provides the model and dictionary files (see [section 11](#11-model-preparation-onnx-models-and-dictionaries)). Video processing (`read_video`) will be added together with video decode (Phase 2).
+From Python you use `OcrSession` for image OCR (or the one-shot `recognize_image`) and the core utilities. The caller provides the model and dictionary files (see [section 11](#11-model-preparation-onnx-models-and-dictionaries)). Video processing (`read_video`) will be added together with video decode (Phase 2).
 
 ### Installation
 
@@ -407,23 +446,32 @@ pip install "git+https://github.com/arabangoo/rust_ocr_transformer"
 import json
 import rust_ocr_transformer as roct
 
-roct.__version__                              # "0.2.2"
+roct.__version__                              # "0.3.0"
 
-# Image OCR: detection + recognition results as a JSON string (DB unclip and XY-Cut reading order applied by default)
-out = roct.recognize_image("page.png", "models/det.onnx", "models/rec.onnx", "models/dict.txt")
+# A session loads and validates the models once and is reused for every image.
+session = roct.OcrSession("models/det.onnx", "models/rec.onnx", "models/dict.txt",
+                          det_long=1600, upscale=False, min_confidence=0.5, threads=0)
 
-# A phone-shot screen photo: automatic orientation correction + proportional detection resolution
-out = roct.recognize_image("photo.jpg", "models/det.onnx", "models/rec.onnx", "models/dict.txt",
-                           auto_rotate=True, det_long=1600)
-for r in json.loads(out):
+# List of regions as a JSON string (boxes in original image coordinates)
+for r in json.loads(session.recognize("page.png")):
     print(r["confidence"], r["text"], r["bbox"])   # {"x":..,"y":..,"width":..,"height":..}
+
+# A phone-shot screen photo: automatic orientation correction, with the applied rotation reported
+detail = json.loads(session.recognize_detailed("photo.jpg", auto_rotate=True))
+print(detail["rotation"], detail["width"], detail["height"], len(detail["regions"]))
+
+session.detector_loads                        # how many detector shapes were loaded so far
+
+# One-shot helper (loads the models on every call; prefer OcrSession for more than one image)
+out = roct.recognize_image("page.png", "models/det.onnx", "models/rec.onnx", "models/dict.txt",
+                           auto_rotate=False, det_long=1600)
 
 # Core utilities
 roct.image_ssim("a.png", "b.png")             # structural similarity of two images (0.0-1.0)
 roct.segments_to_srt(segments_json)           # time-segment JSON string -> SRT subtitle string
 ```
 
-Optional arguments of `recognize_image`: `auto_rotate` (default `False`, 0/90/180/270-degree automatic correction) and `det_long` (default 1600, the detection input long-side px). DB unclip and XY-Cut reading order are always applied.
+`OcrSession` arguments: `det_long` (detection long-side cap, default 1600), `upscale` (enlarge small images up to the cap, default `False`), `min_confidence` (drop weaker results, default 0.5), `threads` (line recognition threads, 0 = CPU count up to 8). Both methods take `auto_rotate` (default `False`). The session releases the GIL during inference, so several Python threads can share one session. A dictionary that does not match the recognition model raises `RuntimeError` at construction.
 
 ### Building (developers and publishers)
 
@@ -495,7 +543,7 @@ done
 | English | `english` | Latin alphanumerics and symbols |
 | Korean | `korean` | outputs precomposed Hangul |
 | Latin (European) | `latin` | Latin-script languages such as French, German, Spanish |
-| Others | `arabic` · `eslav` (Cyrillic) · `greek` · `hindi` · `tamil` · `telugu` · `thai` | each script |
+| Others | `arabic`, `eslav` (Cyrillic), `greek`, `hindi`, `tamil`, `telugu`, `thai` | each script |
 
 To switch languages, change only the recognition model and dictionary paths (the detection model stays the same):
 
@@ -515,7 +563,7 @@ roct image en.png --det-model models/det.onnx \
 
 ### Input shapes
 
-Specify the input shape when constructing a backend (PP-OCRv5 recommended values): detection `(736, 1280)`, recognition `(48, 320)`, classification `(224, 224)`. Even if the model has dynamic inputs, the backend fixes it to this shape at load time.
+Specify the input shape when constructing a backend (PP-OCRv5 recommended values): detection `(736, 1280)`, recognition `(48, 320)`, classification `(224, 224)`. Even if the model has dynamic inputs, the backend fixes it to this shape at load time. For recognition, `(48, 320)` is the base shape; wider buckets are loaded from the same file on demand (see [section 7](#7-per-task-behavior-and-maturity)). `OcrSession` chooses the detection shape from each image's size.
 
 ---
 
@@ -525,44 +573,47 @@ This library is not a standalone app; it is a core dependency you embed at the v
 
 ### 12.1 Embed into a Rust service
 
-Inference is CPU-bound, so wrap it in `spawn_blocking` inside an async server (axum/actix). Load the model once and reuse it (share the engine via `Arc`, since the traits are `Send + Sync`).
+Inference is CPU-bound, so wrap it in `spawn_blocking` inside an async server (axum/actix). Create one `OcrSession` at startup and share it via `Arc` (it is `Send + Sync`; its model caches are internally locked).
 
 ```rust
 use std::sync::Arc;
-use rust_ocr_transformer::{Frame, OcrEngine, TractTextDetector, TractTextRecognizer};
+use rust_ocr_transformer::{OcrConfig, OcrSession};
 
 // load once at startup, then share
-let engine = Arc::new(OcrEngine::new(
-    TractTextDetector::new("models/det.onnx", (736, 1280))?,
-    TractTextRecognizer::new("models/rec.onnx", "models/dict.txt", (48, 320))?,
-));
+let session = Arc::new(OcrSession::with_config(
+    "models/det.onnx", "models/rec.onnx", "models/dict.txt",
+    OcrConfig { det_long: 1600, ..OcrConfig::default() },
+)?);
 
 // handler
-let eng = engine.clone();
-let results = tokio::task::spawn_blocking(move || {
-    let frame = Frame::from_path("upload.png")?;
-    eng.read(&frame)
-}).await??;
+let s = session.clone();
+let out = tokio::task::spawn_blocking(move || s.recognize_path("upload.png", true)).await??;
+// out.rotation, out.width, out.height, out.regions (boxes in upload.png coordinates)
 ```
+
+The detector cache holds up to `OcrConfig::det_cache_size` shapes (default 8, least recently used is dropped). A service that receives images of many different sizes can resize uploads to a few standard sizes to keep detector loads rare; `session.detector_loads()` shows how often it happens.
 
 ### 12.2 Video to subtitles (SRT) pipeline
 
 The SSIM gate thins frames, only passing frames are OCR'd, and temporal merging forms subtitle segments.
 
 ```rust
-use rust_ocr_transformer::{SamplingGate, TemporalMerger, emit};
+use rust_ocr_transformer::{emit, Roi, SamplingGate, TemporalMerger};
 
-let mut gate = SamplingGate::new(0.98);
+let mut gate = SamplingGate::new(0.98)
+    .with_roi(Roi { x: 0.0, y: 0.75, width: 1.0, height: 0.25 })  // subtitle band
+    .with_max_interval(2_000);
 let mut merger = TemporalMerger::new(0.85);
 let mut segments = Vec::new();
 
 for frame in frames {                       // video decode is on the caller side (until Phase 2)
     if !gate.admit(&frame) { continue; }    // skip unchanged frames
-    let text = engine.read(&frame)?
-        .iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" ");
-    if let Some(seg) = merger.push(frame.timestamp, &text) { segments.push(seg); }
+    let out = session.recognize(&frame, false)?;
+    let text = out.regions.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" ");
+    let conf = out.regions.iter().map(|r| r.confidence).fold(1.0f32, f32::min);
+    if let Some(seg) = merger.push_scored(frame.timestamp, &text, conf) { segments.push(seg); }
 }
-if let Some(seg) = merger.finish() { segments.push(seg); }
+if let Some(seg) = merger.finish_at(video_end) { segments.push(seg); }
 std::fs::write("out.srt", emit::to_srt(&segments))?;
 ```
 
@@ -614,20 +665,41 @@ What `backends::tract` provides:
 ```rust
 TractModel::load(path, in_h, in_w) -> Result<TractModel>   // loads even dynamic inputs after fixing them statically
 fn dims(&self) -> (usize, usize)
-fn run(&self, data: Vec<f32>) -> Result<(Vec<f32>, Vec<usize>)>  // (output slice, shape)
+fn run(&self, data: Vec<f32>) -> Result<(Vec<f32>, Vec<usize>)>  // (output slice, shape); rejects a wrong-sized input
+fn probe_output_shape(&self) -> Result<Vec<usize>>              // one zero-input run, used for contract checks
 
-TractTextDetector::new(model, (h, w))            // .with_threshold(f32) . with_unclip(ratio) re-expands DB boxes
-TractTextRecognizer::new(model, dict, (h, w))
+TractTextDetector::new(model, (h, w))            // .with_threshold(bin) .with_box_threshold(score) .with_unclip(ratio)
+                                                 // .with_xycut_gap(px) .with_channel_order(order)
+TractTextRecognizer::new(model, dict, (h, w))    // validates dict vs. classes; .with_width_buckets(widths)
+                                                 // .with_threads(n) .with_channel_order(order)
 TractClassifier::new(model, labels, (h, w))      // .with_top_k(usize)
 TractObjectDetector::new(model, labels, (h, w))  // .with_thresholds(score, iou)
 TractDocOrientation::new(model, (h, w))          // orientation classification 0/90/180/270 -> .predict_conf / .correct(frame, min_conf)
+```
+
+What `backends::session` provides:
+
+```rust
+OcrSession::new(det, rec, dict) -> Result<OcrSession>
+OcrSession::with_config(det, rec, dict, OcrConfig { .. }) -> Result<OcrSession>
+fn recognize(&self, frame: &Frame, auto_rotate: bool) -> Result<OcrOutput>
+fn recognize_path(&self, path, auto_rotate: bool) -> Result<OcrOutput>
+fn detector_loads(&self) -> usize
+
+// OcrConfig fields and defaults
+det_long: 1600, upscale: false, min_text_confidence: 0.5, box_threshold: 0.6, unclip_ratio: 1.5,
+xycut_gap: 8, rec_height: 48, rec_widths: [320, 640, 960, 1280, 1920, 2560, 3200], threads: 0,
+channel_order: ChannelOrder::Bgr, det_cache_size: 8
+
+// kept for compatibility: builds a session per call and returns the regions
+recognize_image_auto(frame, det, rec, dict, auto_rotate, det_long) -> Result<Vec<Recognized>>
 ```
 
 ---
 
 ## 14. Build, Feature Combinations, and Testing
 
-If you clone this repository, you need to build it once with a **Rust toolchain (stable, 1.74 or newer recommended)** before using it.
+If you clone this repository, you need to build it once with a **Rust toolchain (stable, 1.82 or newer)** before using it.
 
 | Use case | Build command | Result |
 |---|---|---|
@@ -647,11 +719,14 @@ cargo build --release --features cli
 maturin develop --release
 
 # Test / lint
-cargo test                  # postprocessing pure logic (softmax, argmax, IoU, NMS, CTC) + pipeline integration
-cargo clippy --all-targets
+cargo test                  # pure logic + pipeline integration (no model files needed)
+cargo clippy --all-targets --features cli
+
+# Real-model regression tests (skipped by default; needs the PP-OCRv5 Korean models)
+ROCT_MODEL_DIR=path/to/models cargo test --release --test real_models -- --ignored
 ```
 
-The tests verify what works without external models: with synthetic images they check the SSIM gate, temporal merging, SRT output, and trait-composition engine wiring, and with synthetic tensors they deterministically check NMS, softmax, CTC, and IoU postprocessing (`tests/pipeline.rs`, unit tests in `src/postprocess.rs`).
+The default tests verify what works without external models: the SSIM gate (global, block, ROI, forced interval), temporal merging rules (medoid text, end times, empty and out-of-order observations, maximum gap), SRT output, trait-composition engine wiring, CTC decoding including short tensors, dictionary alignment, channel order, and rotation back-mapping of boxes. The real-model tests in `tests/real_models.rs` read the synthetic fixtures in `tests/fixtures` with the PP-OCRv5 detection and Korean recognition models and check spaces between words, a long line, exact digits, original-frame coordinates after auto-rotation, rejection of a wrong dictionary, and detector reuse. `ROCT_MODEL_DIR` must contain `det_v5.onnx`, `rec_ko_v5.onnx`, and `ppocrv5_korean_dict.txt`.
 
 ---
 
@@ -664,13 +739,13 @@ rust_ocr_transformer/
   LICENSE                # Apache-2.0
   src/
     lib.rs               # crate root, re-exports
-    types.rs             # common types (Frame/BBox/result types/FrameAnalysis/Segment)
+    types.rs             # common types (Frame/BBox/result types/OcrOutput/FrameAnalysis/Segment)
     tasks.rs             # task traits (TextDetector/Recognizer/ObjectDetector/Classifier/...)
     engine.rs            # OcrEngine (detection + recognition composition), crop_regions
-    preprocess.rs        # letterbox, normalization, CHW tensorization
+    preprocess.rs        # letterbox, normalization, channel order, CHW tensorization
     postprocess.rs       # NMS, softmax, argmax, IoU, CTC, DB connected-component boxes (+ unit tests)
-    sampler.rs           # SSIM sampling gate (video)
-    temporal.rs          # temporal merging (video)
+    sampler.rs           # SSIM sampling gate with ROI, blocks, forced interval (video)
+    temporal.rs          # temporal merging with medoid text and timing rules (video)
     emit.rs              # SRT / JSON / plaintext serialization
     error.rs             # VisionError / Result
     python.rs            # PyO3 bindings (feature = "python")
@@ -679,8 +754,11 @@ rust_ocr_transformer/
     backends/
       mod.rs             # feature gates
       tract.rs           # pure-Rust inference backend (feature = "tract")
+      session.rs         # OcrSession: resident models, filtering, auto-rotation (feature = "tract")
   tests/
     pipeline.rs          # synthetic-fixture integration tests
+    real_models.rs       # real-model regression tests (ignored unless ROCT_MODEL_DIR is set)
+    fixtures/            # synthetic images with known text
 ```
 
 ---
@@ -688,3 +766,45 @@ rust_ocr_transformer/
 ## 16. License
 
 Apache-2.0
+
+---
+
+## 17. Changelog
+
+### 0.3.0
+
+Accuracy and correctness:
+
+- Spaces between words are kept. The recognizer now validates the dictionary against the model's class count and appends PaddleOCR's trailing space class; a mismatched dictionary is a load error instead of silently wrong text.
+- Long lines are read correctly. The recognizer chooses an input width per crop instead of squeezing every line into width 320.
+- Dot-sized detection boxes are dropped (box score threshold 0.6 and a minimum side of 3 px), and `OcrSession` drops empty and low-confidence results.
+- With `auto_rotate`, boxes are returned in the original image's coordinates and the applied rotation is reported (`OcrOutput::rotation`). Upright images with only a few lines no longer trigger the four-direction search.
+- CTC decoding and model outputs are length-checked: a short or mis-shaped tensor is an error (or, in `ctc_greedy_decode`, a truncated read) instead of a panic.
+- Temporal merging: segment ends are the time the change was observed, empty observations close a segment, out-of-order timestamps are ignored and counted, `with_max_gap` and `finish_at` were added, and the segment text is the weighted medoid of the observations instead of the longest string.
+- The PaddleOCR backends feed BGR, the channel order those models are trained with.
+
+Performance and API:
+
+- `OcrSession` (Rust and Python) loads the models once and caches detectors by input shape; the CLI accepts several images in one call and has `--json`, `--upscale`, and `--min-confidence`.
+- Line recognition runs on several threads, and the Python calls release the GIL.
+- `det_long` is now an upper bound: small images are no longer enlarged (opt in with `upscale`).
+- `SamplingGate` gained `with_roi`, `with_blocks`, and `with_max_interval`.
+
+Measured on 11 synthetic Korean and English images with known text (`det_v5.onnx` + `rec_ko_v5.onnx`, same models and machine for both versions):
+
+| | 0.2.2 | 0.3.0 |
+| --- | --- | --- |
+| Character error rate, spaces included | 0.508 | 0.020 |
+| Character error rate, spaces ignored | 0.395 | 0.000 |
+| Long lines read (2 images) | 0 of 2 (empty output) | 2 of 2 |
+| 11 images, total wall time | 15.8 s (one process per image) | 10.9 s (one process for all) |
+
+The remaining errors are missing spaces in small text and in one line of digits. The set is synthetic and small; it is a regression check, not a benchmark of real-world accuracy.
+
+Behavior changes to check when upgrading:
+
+- `recognize_image` / `recognize_image_auto` drop empty and low-confidence (below 0.5) results, and with `auto_rotate` the boxes are in original coordinates.
+- `det_long` no longer enlarges small images.
+- `TemporalMerger` segment `end` values are later (the time the change was seen), and the representative text may differ from the longest observation.
+- A dictionary that does not match the recognition model fails at load time.
+- Minimum supported Rust version is 1.82.

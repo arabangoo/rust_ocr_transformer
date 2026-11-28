@@ -33,18 +33,18 @@ fn temporal_merger_groups_same_text() {
     let mut m = TemporalMerger::new(0.8);
 
     assert!(m.push(Timestamp(0), "hi there").is_none(), "첫 텍스트는 구간을 연다");
-    // 부분 인식(짧음) → 완전 인식(긺)으로 흔들림. 같은 자막으로 병합되고,
-    // 더 완전한(긴) 인식본이 채택되어야 한다.
+    // 한 글자 흔들림 → 같은 자막으로 병합. 대표 텍스트는 가중 medoid 라 다수 관측이 이긴다.
     assert!(
         m.push(Timestamp(100), "hi there!").is_none(),
         "유사 텍스트는 같은 구간으로 병합"
     );
+    assert!(m.push(Timestamp(150), "hi there!").is_none());
 
-    // 완전히 다른 자막 → 직전 구간 확정.
+    // 완전히 다른 자막 → 직전 구간 확정. end 는 전환을 처음 본 시각이다.
     let finished = m.push(Timestamp(200), "goodbye").expect("자막 전환 시 직전 구간 확정");
-    assert_eq!(finished.text, "hi there!", "더 완전한(긴) 인식본을 유지");
+    assert_eq!(finished.text, "hi there!", "다수 관측(medoid)을 대표로");
     assert_eq!(finished.start, Timestamp(0));
-    assert_eq!(finished.end, Timestamp(100));
+    assert_eq!(finished.end, Timestamp(200));
 
     let last = m.finish().expect("스트림 종료 시 마지막 구간 회수");
     assert_eq!(last.text, "goodbye");

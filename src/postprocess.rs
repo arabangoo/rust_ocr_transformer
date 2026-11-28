@@ -84,13 +84,25 @@ pub fn nms(boxes: &[(BBox, f32)], iou_threshold: f32) -> Vec<usize> {
 // ── 작업별 디코딩 ─────────────────────────────────────────────────
 
 /// CTC 그리디 디코딩 — 타임스텝별 argmax → 반복 축약 → blank(0) 제거 → 문자 매핑.
-/// logits 는 [T, C] 행 우선 평탄화, blank=0, 클래스 k(>=1) → `dict[k-1]`.
+/// 입력은 [T, C] 행 우선 평탄화, blank=0, 클래스 k(>=1) → `dict[k-1]`.
 /// 반환: (text, mean_confidence).
+///
+/// **입력 계약**: `logits` 는 타임스텝별 **확률**(softmax 를 거친 값)이어야 confidence 가
+/// 0.0-1.0 이 된다. PaddleOCR ONNX 인식 모델은 확률을 출력한다. 로짓을 내는 모델이면
+/// 행마다 [`softmax`] 를 먼저 적용한다. 사전 범위를 벗어난 클래스는 버려지므로 클래스 수와
+/// 사전 길이는 적재 시점에 맞춰 둔다([`crate::backends::tract::TractTextRecognizer`] 가 검증한다).
+///
+/// 텐서가 `t * c` 보다 짧으면 패닉하지 않고 온전한 타임스텝까지만 읽는다.
+/// 형상을 오류로 거절하려면 호출 전에 검사한다.
 pub fn ctc_greedy_decode(logits: &[f32], t: usize, c: usize, dict: &[String]) -> (String, f32) {
     let mut text = String::new();
     let mut conf_sum = 0f32;
     let mut conf_n = 0usize;
     let mut prev_class = usize::MAX;
+    if c == 0 {
+        return (text, 0.0);
+    }
+    let t = t.min(logits.len() / c);
 
     for step in 0..t {
         let row = &logits[step * c..(step + 1) * c];
@@ -357,6 +369,15 @@ mod tests {
         let (text, conf) = ctc_greedy_decode(&logits, 4, 3, &dict);
         assert_eq!(text, "ab");
         assert!(conf > 0.0);
+    }
+
+    #[test]
+    fn ctc_short_tensor_does_not_panic() {
+        let dict = vec!["a".to_string(), "b".to_string()];
+        // t*c = 6 인데 길이 4 → 온전한 첫 타임스텝만 읽는다.
+        let (text, _) = ctc_greedy_decode(&[0.1, 0.9, 0.0, 0.5], 2, 3, &dict);
+        assert_eq!(text, "a");
+        assert_eq!(ctc_greedy_decode(&[], 5, 0, &dict).0, "");
     }
 
     #[test]

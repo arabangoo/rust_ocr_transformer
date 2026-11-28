@@ -1,8 +1,8 @@
 //! roct — rust_ocr_transformer CLI (`--features cli`).
 //!
-//! 현재 동작하는 명령은 백엔드 없이 쓰는 코어 유틸리티(`ssim`, `srt`)다.
-//! `image` / `video` 는 인식 백엔드(ONNX)가 연결되면 동작한다 — 지금은 정직하게
-//! "미연결" 에러를 내고 종료한다(가짜 출력 금지).
+//! `ssim`, `srt` 는 백엔드 없이 동작하는 코어 유틸리티다. `image`, `classify` 는 tract
+//! 백엔드(기본 feature)로 동작한다. `video` 는 영상 디코드가 아직 없어 정직하게 "미연결"
+//! 에러를 내고 종료한다(가짜 출력 금지).
 
 use clap::{Parser, Subcommand};
 
@@ -23,9 +23,11 @@ enum Cmd {
     Srt { path: String },
     /// 이미지 OCR — 순수 Rust(tract) 백엔드로 검출+인식.
     /// 모델/사전 파일 경로가 필요하다(레포에 미동봉, .gitignore 처리).
+    /// 이미지를 여러 개 주면 모델을 한 번만 적재해 차례로 읽는다.
     Image {
-        /// 입력 이미지 경로.
-        path: String,
+        /// 입력 이미지 경로(하나 이상).
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<String>,
         /// 검출 모델(.onnx) 경로.
         #[arg(long)]
         det_model: String,
@@ -39,9 +41,18 @@ enum Cmd {
         /// 폰을 옆으로 들고 찍은 화면 사진처럼 회전된 입력에 사용(회전 분류기보다 견고).
         #[arg(long)]
         auto_rotate: bool,
-        /// 검출 입력의 긴 변 목표 px(입력 크기에 비례해 검출 해상도 결정, 32 배수 반올림).
+        /// 검출 입력 긴 변의 상한 px(32 배수 반올림). 작은 이미지는 키우지 않는다(--upscale 로 켬).
         #[arg(long, default_value_t = 1600)]
         det_long: usize,
+        /// 긴 변이 --det-long 보다 작은 이미지를 키워서 검출한다.
+        #[arg(long)]
+        upscale: bool,
+        /// 이 값보다 인식 신뢰도가 낮은 결과는 버린다.
+        #[arg(long, default_value_t = 0.5)]
+        min_confidence: f32,
+        /// 결과를 JSON(회전 각도·원본 크기 포함)으로 출력한다. 여러 이미지면 줄마다 한 객체.
+        #[arg(long)]
+        json: bool,
     },
     /// 이미지 분류 — 순수 Rust(tract) 백엔드. 모델/라벨 파일 경로 필요.
     Classify {
@@ -74,26 +85,39 @@ fn main() -> Result<()> {
                 .map_err(|e| OcrError::backend(format!("parse segments json: {e}")))?;
             print!("{}", emit::to_srt(&segs));
         }
-        Cmd::Image { path, det_model, rec_model, dict, auto_rotate, det_long } => {
+        Cmd::Image { paths, det_model, rec_model, dict, auto_rotate, det_long, upscale, min_confidence, json } => {
             #[cfg(feature = "tract")]
             {
-                use rust_ocr_transformer::{recognize_image_auto, Frame};
+                use rust_ocr_transformer::{OcrConfig, OcrSession};
 
-                // 검출+인식 파이프라인은 라이브러리 헬퍼가 담당(unclip·XY-Cut 읽기순서 기본,
-                // auto_rotate 면 0/90/180/270° 자동 선택, det_long 으로 검출 해상도 비례).
-                let frame = Frame::from_path(&path)?;
-                let results = recognize_image_auto(&frame, &det_model, &rec_model, &dict, auto_rotate, det_long)?;
-                for r in &results {
-                    println!(
-                        "[{:.2}] ({},{},{},{})\t{}",
-                        r.confidence, r.bbox.x, r.bbox.y, r.bbox.width, r.bbox.height, r.text
-                    );
+                // 세션이 모델을 한 번 적재해 모든 입력에 재사용한다(unclip·XY-Cut 읽기순서 기본,
+                // auto_rotate 면 0/90/180/270° 자동 선택, 박스는 원본 좌표).
+                let cfg = OcrConfig { det_long, upscale, min_text_confidence: min_confidence, ..OcrConfig::default() };
+                let session = OcrSession::with_config(&det_model, &rec_model, &dict, cfg)?;
+                let multi = paths.len() > 1;
+                for path in &paths {
+                    let out = session.recognize_path(path, auto_rotate)?;
+                    if json {
+                        let line = serde_json::to_string(&out)
+                            .map_err(|e| OcrError::backend(format!("serialize: {e}")))?;
+                        println!("{line}");
+                        continue;
+                    }
+                    if multi {
+                        println!("== {path}");
+                    }
+                    for r in &out.regions {
+                        println!(
+                            "[{:.2}] ({},{},{},{})\t{}",
+                            r.confidence, r.bbox.x, r.bbox.y, r.bbox.width, r.bbox.height, r.text
+                        );
+                    }
+                    eprintln!("{}: {} region(s), rotation {}", path, out.regions.len(), out.rotation);
                 }
-                eprintln!("{} region(s) recognized", results.len());
             }
             #[cfg(not(feature = "tract"))]
             {
-                let _ = (&path, &det_model, &rec_model, &dict, auto_rotate, det_long);
+                let _ = (&paths, &det_model, &rec_model, &dict, auto_rotate, det_long, upscale, min_confidence, json);
                 return Err(OcrError::NotWired(
                     "image OCR needs a recognition backend — build with --features tract",
                 ));

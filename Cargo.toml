@@ -1,9 +1,10 @@
 [package]
 name         = "rust_ocr_transformer"
-version      = "0.2.2"
+version      = "0.3.0"
 edition      = "2021"
+rust-version = "1.82"
 license      = "Apache-2.0"
-description  = "Video-first Rust OCR pipeline — smart frame sampling (SSIM) + temporal dedup, emitting timestamped text/SRT for RAG ingestion. Recognition backends are embedded behind traits, not reinvented."
+description  = "Pure-Rust OCR pipeline for images and video: resident ONNX models behind task traits, SSIM frame sampling, temporal dedup, timestamped text and SRT for RAG ingestion."
 repository   = "https://github.com/arabangoo/rust_ocr_transformer"
 readme       = "README.md"
 keywords     = ["ocr", "video", "subtitle", "onnx", "rag"]
