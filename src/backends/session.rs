@@ -27,9 +27,11 @@ pub struct OcrConfig {
     pub upscale: bool,
     /// 이 값보다 인식 신뢰도가 낮거나 텍스트가 빈 결과는 버린다. 기본 0.5. 0.0 이면 빈 텍스트만 버린다.
     pub min_text_confidence: f32,
-    /// DB 박스 점수 임계값(사각형 안 확률맵 평균). 기본 0.6.
+    /// DB 이진화 임계값(확률맵에서 글자 영역으로 볼 하한). 기본 0.3(PP-OCRv5). PP-OCRv6 검출은 0.2 를 권장한다.
+    pub bin_threshold: f32,
+    /// DB 박스 점수 임계값(사각형 안 확률맵 평균). 기본 0.6(PP-OCRv5). PP-OCRv6 은 small 과 medium 0.45, tiny 0.4.
     pub box_threshold: f32,
-    /// DB unclip 비율. 기본 1.5.
+    /// DB unclip 비율. 기본 1.5(PP-OCRv5). PP-OCRv6 은 1.4.
     pub unclip_ratio: f32,
     /// XY-Cut 분할 간격(px). 기본 8.
     pub xycut_gap: usize,
@@ -51,6 +53,7 @@ impl Default for OcrConfig {
             det_long: 1600,
             upscale: false,
             min_text_confidence: 0.5,
+            bin_threshold: 0.3,
             box_threshold: 0.6,
             unclip_ratio: 1.5,
             xycut_gap: 8,
@@ -188,6 +191,7 @@ impl OcrSession {
         }
         let det = Arc::new(
             TractTextDetector::new(&self.det_model, shape)?
+                .with_threshold(self.config.bin_threshold)
                 .with_box_threshold(self.config.box_threshold)
                 .with_unclip(self.config.unclip_ratio)
                 .with_xycut_gap(self.config.xycut_gap)

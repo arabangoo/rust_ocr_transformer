@@ -45,8 +45,11 @@ impl PyOcrSession {
     /// - `upscale` (기본 False): 작은 이미지를 `det_long` 까지 키워서 검출할지.
     /// - `min_confidence` (기본 0.5): 이보다 낮은 인식 결과는 버린다.
     /// - `threads` (기본 0 = CPU 수, 최대 8): 줄 인식 스레드 수.
+    /// - `bin_threshold`, `box_threshold`, `unclip_ratio` (기본 0.3, 0.6, 1.5 = PP-OCRv5 검출값):
+    ///   DB 후처리. PP-OCRv6 검출은 0.2, 0.45(tiny 는 0.4), 1.4 를 권장한다.
     #[new]
-    #[pyo3(signature = (det_model, rec_model, dict_path, det_long = 1600, upscale = false, min_confidence = 0.5, threads = 0))]
+    #[pyo3(signature = (det_model, rec_model, dict_path, det_long = 1600, upscale = false, min_confidence = 0.5, threads = 0, bin_threshold = 0.3, box_threshold = 0.6, unclip_ratio = 1.5))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         det_model: &str,
         rec_model: &str,
@@ -55,12 +58,18 @@ impl PyOcrSession {
         upscale: bool,
         min_confidence: f32,
         threads: usize,
+        bin_threshold: f32,
+        box_threshold: f32,
+        unclip_ratio: f32,
     ) -> PyResult<Self> {
         let cfg = crate::OcrConfig {
             det_long,
             upscale,
             min_text_confidence: min_confidence,
             threads,
+            bin_threshold,
+            box_threshold,
+            unclip_ratio,
             ..crate::OcrConfig::default()
         };
         Ok(Self { inner: crate::OcrSession::with_config(det_model, rec_model, dict_path, cfg).map_err(err)? })

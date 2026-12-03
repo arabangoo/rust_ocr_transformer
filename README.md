@@ -108,7 +108,7 @@ for r in json.loads(session.recognize("page.png")):
 
 ```toml
 [dependencies]
-rust_ocr_transformer = { git = "https://github.com/arabangoo/rust_ocr_transformer", tag = "v0.3.0" }
+rust_ocr_transformer = { git = "https://github.com/arabangoo/rust_ocr_transformer", tag = "v0.3.1" }
 ```
 
 ### Feature list
@@ -311,7 +311,7 @@ Verification and limitation notes:
 
 - **The dictionary is validated against the model at load time.** The recognition model's class indices and the character dictionary must correspond 1:1, so `TractTextRecognizer::new` runs the model once and compares its class count with the dictionary. `classes = entries + 1` (blank) is accepted as is. `classes = entries + 2` means the model has PaddleOCR's trailing space class, so a space is appended to the dictionary; before 0.3.0 that class was silently dropped and every space between words disappeared. Any other count is a load error, because a dictionary from another model or language shifts every character (a Chinese dictionary on a Korean model turns Hangul into Chinese characters). See [section 11](#11-model-preparation-onnx-models-and-dictionaries).
 - **The recognizer picks an input width per crop.** A line crop is resized to height 48 with its aspect ratio kept, and the smallest width bucket that fits is used (default 320, 640, 960, 1280, 1920, 2560, 3200; set with `with_width_buckets`). Each bucket model is loaded the first time it is needed and reused afterwards; if the model cannot be loaded at a width (a fixed-width model), the base width is used instead. Forcing every line into width 320 squeezed long lines until recognition returned nothing and dropped digits from amounts and dates. Crops are recognized on several threads (`with_threads`, default = CPU count up to 8).
-- **Detection boxes are filtered.** A box is kept only when its shorter side is at least 3 px in the detection map and the mean probability inside its rectangle is at least 0.6 (`with_box_threshold`, the same definition as PaddleOCR's `det_db_box_thresh`). This removes the dot-sized boxes that used to produce stray characters. `OcrSession` also drops results whose text is empty or whose confidence is below 0.5 (`OcrConfig::min_text_confidence`).
+- **Detection boxes are filtered.** A pixel counts as text when its probability is at least 0.3 (`OcrConfig::bin_threshold`, PaddleOCR's `det_db_thresh`). A box is kept only when its shorter side is at least 3 px in the detection map and the mean probability inside its rectangle is at least 0.6 (`OcrConfig::box_threshold`, PaddleOCR's `det_db_box_thresh`). This removes the dot-sized boxes that used to produce stray characters. These defaults are the PP-OCRv5 detection values; PP-OCRv6 detection models are trained for 0.2, 0.45 (0.4 for tiny) and unclip 1.4, and lose most of their gain with the v5 values (see [section 11](#11-model-preparation-onnx-models-and-dictionaries)). `OcrSession` also drops results whose text is empty or whose confidence is below 0.5 (`OcrConfig::min_text_confidence`).
 - **DB unclip is applied.** DB detection predicts a region shrunk relative to the glyphs, so before cropping, boxes are re-expanded the same way as PaddleOCR (offset `d = area×ratio/perimeter`, default ratio 1.5) to prevent glyph edges (especially the first character) from being clipped. Tune it with `TractTextDetector::with_unclip(ratio)`. On clean Korean, accuracy dropped noticeably from glyph clipping without unclip and was measured to normalize once applied.
 - **Reading-order sorting (XY-Cut).** Connected-component extraction follows raster-scan order, so words come out scrambled. The detector recovers reading order with a recursive XY-Cut (`postprocess::xy_cut_order`): it projects boxes onto Y to cut horizontal bands (rows), then projects each band onto X to cut vertical columns, recursively, so even complex layouts (multi-column, tables, side-by-side panels such as a table plus its description) read the left column fully before moving to the next (the effect is confirmed on the panel structure of screen photos straightened with `--auto-rotate`). Sorting uses the tight boxes before unclip, because expanded boxes overlap between lines and interfere with the projection split. Adjust the split gap with `with_xycut_gap`; a simple line-grouping version (`reading_order`) also remains in the public API. Note one limit of the rule-based cut: when two columns have lines on exactly the same rows with gaps between the rows, the Y cut comes first and the page is read row by row across both columns. That is the right order for a key-value table and the wrong order for a two-column article, and projection alone cannot tell them apart.
 - **Detection boxes are axis-aligned** (no rotated unclip). This is sufficient for horizontal subtitles and on-screen text, but skewed individual lines are a target for future work.
@@ -383,7 +383,7 @@ cargo build --release --features cli
 
 | Subcommand | Arguments | Behavior |
 |---|---|---|
-| `image` | `<path>...` `--det-model` `--rec-model` `--dict` `[--auto-rotate]` `[--det-long N]` `[--upscale]` `[--min-confidence F]` `[--json]` | image OCR (detection + recognition) for one or more images; the models are loaded once for all of them. `--auto-rotate` for automatic orientation correction, `--det-long` for the detection long-side cap (default 1600), `--upscale` to enlarge small images up to that cap, `--min-confidence` to drop weak results (default 0.5). Prints `[score] (x,y,w,h) text` per region (with a `== path` header when several images are given), or one JSON object per image with `--json`. Boxes are in original image coordinates. |
+| `image` | `<path>...` `--det-model` `--rec-model` `--dict` `[--auto-rotate]` `[--det-long N]` `[--upscale]` `[--min-confidence F]` `[--bin-threshold F]` `[--box-threshold F]` `[--unclip-ratio F]` `[--json]` | image OCR (detection + recognition) for one or more images; the models are loaded once for all of them. `--auto-rotate` for automatic orientation correction, `--det-long` for the detection long-side cap (default 1600), `--upscale` to enlarge small images up to that cap, `--min-confidence` to drop weak results (default 0.5). `--bin-threshold`, `--box-threshold`, `--unclip-ratio` set the DB postprocess (defaults 0.3, 0.6, 1.5 for PP-OCRv5 detection; use 0.2, 0.45 or 0.4 for tiny, 1.4 for PP-OCRv6 detection). Prints `[score] (x,y,w,h) text` per region (with a `== path` header when several images are given), or one JSON object per image with `--json`. Boxes are in original image coordinates. |
 | `classify` | `<path>` `--model` `--labels` | image classification (top-k) |
 | `ssim` | `<a> <b>` | prints the structural similarity of two images (the sampling-gate metric) |
 | `srt` | `<segments.json>` | time-segment JSON -> SRT subtitles (stdout) |
@@ -419,7 +419,7 @@ Behavior and options:
 
 - **`--auto-rotate`**: picks, among 0/90/180/270 degrees, the orientation whose confident regions contain the most characters. A straight input is checked at 0 degrees once and passes quickly; all four orientations are tried only when 0 degrees does not read well. The printed boxes are in the coordinates of the file you passed in, and `--json` reports the applied `rotation`.
 - **`--det-long N`**: the upper bound of the detection input's long side (rounded to a multiple of 32, default 1600). Images smaller than this are detected at their own size unless `--upscale` is given.
-- **Fine tuning**: the DB unclip ratio (default 1.5), the box score threshold (default 0.6), and the XY-Cut split gap (default 8) are set through `OcrConfig` or the detector builders (`TractTextDetector::with_unclip` / `with_box_threshold` / `with_xycut_gap`).
+- **Fine tuning**: the DB binarization threshold (default 0.3), the box score threshold (default 0.6), the unclip ratio (default 1.5), and the XY-Cut split gap (default 8) are set through `OcrConfig` or the detector builders (`TractTextDetector::with_threshold` / `with_box_threshold` / `with_unclip` / `with_xycut_gap`). The first three are also CLI options (`--bin-threshold`, `--box-threshold`, `--unclip-ratio`) and `OcrSession` keyword arguments in Python. Match them to the detection model: PP-OCRv5 uses the defaults, PP-OCRv6 uses 0.2, 0.45 (0.4 for tiny), 1.4.
 - **Speed**: the large server det is slow to load. For large batches, using the lightweight mobile det to quickly find the orientation is practical. See [section 11](#11-model-preparation-onnx-models-and-dictionaries) for the detection/recognition models and dictionaries.
 
 ---
@@ -446,11 +446,15 @@ pip install "git+https://github.com/arabangoo/rust_ocr_transformer"
 import json
 import rust_ocr_transformer as roct
 
-roct.__version__                              # "0.3.0"
+roct.__version__                              # "0.3.1"
 
 # A session loads and validates the models once and is reused for every image.
 session = roct.OcrSession("models/det.onnx", "models/rec.onnx", "models/dict.txt",
                           det_long=1600, upscale=False, min_confidence=0.5, threads=0)
+
+# With a PP-OCRv6 detection model, pass the DB postprocess values it was trained for.
+v6 = roct.OcrSession("models/det_v6_tiny.onnx", "models/rec.onnx", "models/dict.txt",
+                     bin_threshold=0.2, box_threshold=0.4, unclip_ratio=1.4)
 
 # List of regions as a JSON string (boxes in original image coordinates)
 for r in json.loads(session.recognize("page.png")):
@@ -471,7 +475,7 @@ roct.image_ssim("a.png", "b.png")             # structural similarity of two ima
 roct.segments_to_srt(segments_json)           # time-segment JSON string -> SRT subtitle string
 ```
 
-`OcrSession` arguments: `det_long` (detection long-side cap, default 1600), `upscale` (enlarge small images up to the cap, default `False`), `min_confidence` (drop weaker results, default 0.5), `threads` (line recognition threads, 0 = CPU count up to 8). Both methods take `auto_rotate` (default `False`). The session releases the GIL during inference, so several Python threads can share one session. A dictionary that does not match the recognition model raises `RuntimeError` at construction.
+`OcrSession` arguments: `det_long` (detection long-side cap, default 1600), `upscale` (enlarge small images up to the cap, default `False`), `min_confidence` (drop weaker results, default 0.5), `threads` (line recognition threads, 0 = CPU count up to 8), `bin_threshold`, `box_threshold`, `unclip_ratio` (DB postprocess, defaults 0.3, 0.6, 1.5 for PP-OCRv5 detection; added in 0.3.1). Both methods take `auto_rotate` (default `False`). The session releases the GIL during inference, so several Python threads can share one session. A dictionary that does not match the recognition model raises `RuntimeError` at construction.
 
 ### Building (developers and publishers)
 
@@ -560,6 +564,39 @@ roct image en.png --det-model models/det.onnx \
 > In PP-OCRv5, Japanese is not a separate model; the general CJK (`chinese`) model handles Han characters and kana together.
 
 > **The dictionary must match the model exactly.** The recognition model's number of output classes and the dictionary's length and character order must correspond 1:1 for correct recognition. Even for the same language, the dictionary differs by model version (v3/v4/v5), so use the dedicated dictionary distributed with the model. A mismatched dictionary maps every character incorrectly.
+
+### PP-OCRv6 detection and multilingual recognition (from 0.3.1)
+
+PP-OCRv6 (June 2026) ships official ONNX files from PaddlePaddle on Hugging Face (Apache-2.0). Detection is language-agnostic, so a v6 detector can sit in front of any recognizer, including the PP-OCRv5 Korean one.
+
+```bash
+base="https://huggingface.co/PaddlePaddle"
+curl -sL -o models/det_v6_tiny.onnx   "$base/PP-OCRv6_tiny_det_onnx/resolve/main/inference.onnx"    # 1.8 MB
+curl -sL -o models/det_v6_medium.onnx "$base/PP-OCRv6_medium_det_onnx/resolve/main/inference.onnx"  # 62 MB
+curl -sL -o models/rec_v6_small.onnx  "$base/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx"   # 21 MB
+curl -sL -o models/rec_v6_small.yml   "$base/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml"
+```
+
+The v6 recognition dictionary (18,708 entries) is stored in `inference.yml` under `PostProcess.character_dict`; write it one entry per line to make the `dict.txt` the recognizer expects. The v6 recognizer covers Simplified and Traditional Chinese, English, Japanese, and 46 Latin-script languages. It has no Hangul, so Korean stays on `korean_PP-OCRv5_mobile_rec`.
+
+| Detection model | `bin_threshold` | `box_threshold` | `unclip_ratio` |
+| --- | --- | --- | --- |
+| PP-OCRv3, PP-OCRv5 (defaults) | 0.3 | 0.6 | 1.5 |
+| PP-OCRv6 tiny | 0.2 | 0.4 | 1.4 |
+| PP-OCRv6 small, medium | 0.2 | 0.45 | 1.4 |
+
+The values come from each model's `inference.yml`. Measured on 50 synthetic images with known text (clean Korean screens and lines, plus blurred and JPEG-compressed, noisy and tilted, and small-on-1920x1080 variants), with the PP-OCRv5 Korean recognizer and the same machine for every row:
+
+| Detection | Character error rate (spaces ignored) | Noisy and tilted subset | Per 1920x1080 image, models loaded |
+| --- | --- | --- | --- |
+| PP-OCRv3 mobile, defaults | 0.262 | 0.988 | 2.17 s |
+| PP-OCRv5 server, defaults | 0.249 | 0.932 | 27.6 s |
+| PP-OCRv6 tiny, v5 values | 0.261 | 0.988 | |
+| PP-OCRv6 tiny, v6 values | 0.121 | 0.401 | 1.63 s |
+| PP-OCRv6 medium, v6 values | 0.145 | 0.506 | 9.70 s |
+| PP-OCRv6 small, v6 values | 0.260 | 0.677 | 2.97 s |
+
+With this backend, PP-OCRv6 small detection dropped whole middle lines on the small-on-1920x1080 images (error rate 0.313 on that subset while tiny and medium stayed at 0.005 and 0.003); the cause has not been isolated, so prefer tiny or medium. The set is synthetic (rendered fonts, generated noise); it shows the direction and the dependence on thresholds, not real-world accuracy.
 
 ### Input shapes
 
@@ -687,7 +724,7 @@ fn recognize_path(&self, path, auto_rotate: bool) -> Result<OcrOutput>
 fn detector_loads(&self) -> usize
 
 // OcrConfig fields and defaults
-det_long: 1600, upscale: false, min_text_confidence: 0.5, box_threshold: 0.6, unclip_ratio: 1.5,
+det_long: 1600, upscale: false, min_text_confidence: 0.5, bin_threshold: 0.3, box_threshold: 0.6, unclip_ratio: 1.5,
 xycut_gap: 8, rec_height: 48, rec_widths: [320, 640, 960, 1280, 1920, 2560, 3200], threads: 0,
 channel_order: ChannelOrder::Bgr, det_cache_size: 8
 
@@ -726,7 +763,7 @@ cargo clippy --all-targets --features cli
 ROCT_MODEL_DIR=path/to/models cargo test --release --test real_models -- --ignored
 ```
 
-The default tests verify what works without external models: the SSIM gate (global, block, ROI, forced interval), temporal merging rules (medoid text, end times, empty and out-of-order observations, maximum gap), SRT output, trait-composition engine wiring, CTC decoding including short tensors, dictionary alignment, channel order, and rotation back-mapping of boxes. The real-model tests in `tests/real_models.rs` read the synthetic fixtures in `tests/fixtures` with the PP-OCRv5 detection and Korean recognition models and check spaces between words, a long line, exact digits, original-frame coordinates after auto-rotation, rejection of a wrong dictionary, and detector reuse. `ROCT_MODEL_DIR` must contain `det_v5.onnx`, `rec_ko_v5.onnx`, and `ppocrv5_korean_dict.txt`.
+The default tests verify what works without external models: the SSIM gate (global, block, ROI, forced interval), temporal merging rules (medoid text, end times, empty and out-of-order observations, maximum gap), SRT output, trait-composition engine wiring, CTC decoding including short tensors, dictionary alignment, channel order, and rotation back-mapping of boxes. The real-model tests in `tests/real_models.rs` read the synthetic fixtures in `tests/fixtures` with the PP-OCRv5 detection and Korean recognition models and check spaces between words, a long line, exact digits, original-frame coordinates after auto-rotation, rejection of a wrong dictionary, and detector reuse. `ROCT_MODEL_DIR` must contain `det_v5.onnx`, `rec_ko_v5.onnx`, and `ppocrv5_korean_dict.txt`. If it also contains `det_v6_tiny.onnx`, two more tests run PP-OCRv6 tiny detection with the v6 thresholds (spaces and digits on the clean fixtures, and the IP, port, and version on the noisy, tilted `n04_noisy.png`); without that file they are skipped.
 
 ---
 
@@ -770,6 +807,13 @@ Apache-2.0
 ---
 
 ## 17. Changelog
+
+### 0.3.1
+
+- The DB detection postprocess is configurable everywhere: `OcrConfig::bin_threshold` (new, default 0.3), and the `bin_threshold`, `box_threshold`, `unclip_ratio` keyword arguments of the Python `OcrSession` and the `--bin-threshold`, `--box-threshold`, `--unclip-ratio` CLI options. Before 0.3.1 only Rust callers could change the box threshold and unclip ratio, and the binarization threshold was fixed at 0.3.
+- Defaults are unchanged (0.3, 0.6, 1.5), so existing PP-OCRv3 and PP-OCRv5 setups behave exactly as in 0.3.0.
+- Section 11 documents PP-OCRv6 detection and recognition: download, dictionary extraction, the values each model needs, and a comparison on a synthetic set. PP-OCRv6 tiny detection with its own values cut the character error rate from 0.262 to 0.121 against the PP-OCRv3 mobile detector and was faster per image; with the v5 values it gained nothing.
+- New real-model tests for PP-OCRv6 tiny detection (run when `det_v6_tiny.onnx` is present) and a new fixture `tests/fixtures/n04_noisy.png`.
 
 ### 0.3.0
 

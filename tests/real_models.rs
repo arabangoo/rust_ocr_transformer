@@ -6,12 +6,13 @@
 //! ```
 //! `ROCT_MODEL_DIR` 에는 `det_v5.onnx`(PP-OCRv5 검출), `rec_ko_v5.onnx`(PP-OCRv5 한국어 인식),
 //! `ppocrv5_korean_dict.txt`(그 모델의 사전)가 있어야 한다(README 11장).
+//! `det_v6_tiny.onnx`(PP-OCRv6 tiny 검출)가 있으면 v6 임계값 시험도 돈다. 없으면 그 시험만 건너뛴다.
 //! 픽스처는 정답을 아는 합성 이미지다(`tests/fixtures`).
 #![cfg(feature = "tract")]
 
 use std::path::PathBuf;
 
-use rust_ocr_transformer::{OcrSession, TractTextRecognizer};
+use rust_ocr_transformer::{OcrConfig, OcrSession, TractTextRecognizer};
 
 fn models() -> PathBuf {
     PathBuf::from(std::env::var("ROCT_MODEL_DIR").expect("set ROCT_MODEL_DIR to run real-model tests"))
@@ -89,4 +90,33 @@ fn session_reuses_detector_for_same_shape() {
     s.recognize_path(fixture("g01_spaced.png"), false).unwrap();
     s.recognize_path(fixture("g01_spaced.png"), false).unwrap();
     assert_eq!(s.detector_loads(), 1);
+}
+
+/// PP-OCRv6 tiny 검출을 v6 권장 DB 후처리(0.2, 0.4, 1.4)로 돌린다. `det_v6_tiny.onnx` 가 없으면 건너뛴다.
+fn session_v6_tiny() -> Option<OcrSession> {
+    let m = models();
+    let det = m.join("det_v6_tiny.onnx");
+    if !det.exists() {
+        eprintln!("skip: {} not found", det.display());
+        return None;
+    }
+    let cfg = OcrConfig { bin_threshold: 0.2, box_threshold: 0.4, unclip_ratio: 1.4, ..OcrConfig::default() };
+    Some(OcrSession::with_config(det, m.join("rec_ko_v5.onnx"), m.join("ppocrv5_korean_dict.txt"), cfg).expect("session"))
+}
+
+#[test]
+#[ignore]
+fn v6_detector_keeps_spaces_and_digits() {
+    let Some(s) = session_v6_tiny() else { return };
+    assert_eq!(text_of(&s, "g01_spaced.png", false), "오늘 회의는 오후 3시에 시작합니다");
+    assert_eq!(text_of(&s, "g11_money.png", false).replace(' ', ""), "금액1,234,500원부가세포함2026-11-28");
+}
+
+#[test]
+#[ignore]
+fn v6_detector_reads_noisy_tilted_lines() {
+    // 잡음과 블러와 2.5도 기울임을 넣은 합성 화면. v5 검출 기본값(0.3, 0.6, 1.5)으로는 줄을 하나도 못 찾았다.
+    let Some(s) = session_v6_tiny() else { return };
+    let t = text_of(&s, "n04_noisy.png", false).replace(' ', "");
+    assert!(t.contains("10.179.16.25") && t.contains("8443") && t.contains("v3.0.261121"), "{t}");
 }

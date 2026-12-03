@@ -50,6 +50,15 @@ enum Cmd {
         /// 이 값보다 인식 신뢰도가 낮은 결과는 버린다.
         #[arg(long, default_value_t = 0.5)]
         min_confidence: f32,
+        /// DB 이진화 임계값. 기본 0.3(PP-OCRv5 검출). PP-OCRv6 검출은 0.2.
+        #[arg(long, default_value_t = 0.3)]
+        bin_threshold: f32,
+        /// DB 박스 점수 임계값. 기본 0.6(PP-OCRv5 검출). PP-OCRv6 은 0.45, tiny 는 0.4.
+        #[arg(long, default_value_t = 0.6)]
+        box_threshold: f32,
+        /// DB unclip 비율. 기본 1.5(PP-OCRv5 검출). PP-OCRv6 은 1.4.
+        #[arg(long, default_value_t = 1.5)]
+        unclip_ratio: f32,
         /// 결과를 JSON(회전 각도·원본 크기 포함)으로 출력한다. 여러 이미지면 줄마다 한 객체.
         #[arg(long)]
         json: bool,
@@ -85,14 +94,35 @@ fn main() -> Result<()> {
                 .map_err(|e| OcrError::backend(format!("parse segments json: {e}")))?;
             print!("{}", emit::to_srt(&segs));
         }
-        Cmd::Image { paths, det_model, rec_model, dict, auto_rotate, det_long, upscale, min_confidence, json } => {
+        Cmd::Image {
+            paths,
+            det_model,
+            rec_model,
+            dict,
+            auto_rotate,
+            det_long,
+            upscale,
+            min_confidence,
+            bin_threshold,
+            box_threshold,
+            unclip_ratio,
+            json,
+        } => {
             #[cfg(feature = "tract")]
             {
                 use rust_ocr_transformer::{OcrConfig, OcrSession};
 
                 // 세션이 모델을 한 번 적재해 모든 입력에 재사용한다(unclip·XY-Cut 읽기순서 기본,
                 // auto_rotate 면 0/90/180/270° 자동 선택, 박스는 원본 좌표).
-                let cfg = OcrConfig { det_long, upscale, min_text_confidence: min_confidence, ..OcrConfig::default() };
+                let cfg = OcrConfig {
+                    det_long,
+                    upscale,
+                    min_text_confidence: min_confidence,
+                    bin_threshold,
+                    box_threshold,
+                    unclip_ratio,
+                    ..OcrConfig::default()
+                };
                 let session = OcrSession::with_config(&det_model, &rec_model, &dict, cfg)?;
                 let multi = paths.len() > 1;
                 for path in &paths {
@@ -117,7 +147,8 @@ fn main() -> Result<()> {
             }
             #[cfg(not(feature = "tract"))]
             {
-                let _ = (&paths, &det_model, &rec_model, &dict, auto_rotate, det_long, upscale, min_confidence, json);
+                let _ = (&paths, &det_model, &rec_model, &dict, auto_rotate, det_long, upscale, min_confidence);
+                let _ = (bin_threshold, box_threshold, unclip_ratio, json);
                 return Err(OcrError::NotWired(
                     "image OCR needs a recognition backend — build with --features tract",
                 ));
